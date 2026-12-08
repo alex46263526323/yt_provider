@@ -1,10 +1,10 @@
 {
   "type": "music",
   "domain": "yt_music_stream",
+  "stage": "beta",
   "name": "YT Music Stream",
-  "description": "Catalogue en streaming direct via ytmusicapi et yt-dlp",
-  "codeowners": ["@local"],
-  "requirements": ["ytmusicapi>=1.8.0", "yt-dlp>=2025.1.15"],
-  "provides": ["artist", "album", "track", "playlist"],
+  "description": "Passerelle légère vers YT Music Hub (catalogue, cache FLAC et streaming sur Ubuntu)",
+  "codeowners": ["@alex46263526323"],
+  "requirements": ["aiohttp>=3.9.0"],
   "multi_instance": false
 }
