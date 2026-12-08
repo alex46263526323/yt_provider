@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+import yt_dlp
+from music_assistant_models.enums import ContentType, MediaType, ProviderFeature
+from music_assistant_models.media_items import (
+    Album,
+    Artist,
+    AudioFormat,
+    Playlist,
+    SearchResults,
+    Track,
+)
+from music_assistant_models.streamdetails import StreamDetails
+from ytmusicapi import YTMusic
+
+from music_assistant.models.music_provider import MusicProvider
+
+if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.provider import ProviderManifest
+
+    from music_assistant.mass import MusicAssistant
+
+SUPPORTED_FEATURES = {
+    ProviderFeature.SEARCH,
+    ProviderFeature.ARTIST_ALBUMS,
+    ProviderFeature.ARTIST_TOPTRACKS,
+}
+
+
+async def setup(
+    mass: MusicAssistant,
+    manifest: ProviderManifest,
+    config: ProviderConfig,
+) -> CustomYTStreamProvider:
+    """Initialise l'instance du provider."""
+    return CustomYTStreamProvider(mass, manifest, config, SUPPORTED_FEATURES)
+
+
+class CustomYTStreamProvider(MusicProvider):
+    """Provider musical branché sur ytmusicapi et yt-dlp."""
+
+    def __init__(
+        self,
+        mass: MusicAssistant,
+        manifest: ProviderManifest,
+        config: ProviderConfig,
+        supported_features: set[ProviderFeature],
+    ) -> None:
+        super().__init__(mass, manifest, config, supported_features)
+        self._yt: YTMusic | None = None
+
+    async def handle_async_init(self) -> None:
+        """Initialise YTMusic sans bloquer la boucle asyncio."""
+        self._yt = await asyncio.to_thread(YTMusic)
+
+    @property
+    def yt(self) -> YTMusic:
+        if self._yt is None:
+            self._yt = YTMusic()
+        return self._yt
+
+    def _best_thumb(self, item: dict) -> str | None:
+        thumbs = item.get("thumbnails")
+        if thumbs and isinstance(thumbs, list):
+            return thumbs[-1].get("url")
+        return None
+
+    def _repair_title_artist(self, title: str, artist: str) -> tuple[str, str]:
+        if (not artist or artist.lower() in {"inconnu", "unknown"}) and " - " in title:
+            left, right = title.split(" - ", 1)
+            return right.strip(), left.strip()
+        return title.strip(), artist.strip()
+
+    def _parse_track(self, raw: dict, fallback_artist: str = "Inconnu") -> Track | None:
+        video_id = raw.get("videoId")
+        if not video_id:
+            return None
+        artists_raw = raw.get("artists") or []
+        raw_artist = artists_raw[0].get("name") if artists_raw else fallback_artist
+        title, artist = self._repair_title_artist(raw.get("title", ""), raw_artist)
+        track = Track(
+            item_id=video_id,
+            provider=self.instance_id,
+            name=title,
+            provider_mappings={
+                self.instance_id: {
+                    "item_id": video_id,
+                    "url": f"https://music.youtube.com/watch?v={video_id}",
+                }
+            },
+        )
+        track.artists = [
+            Artist(
+                item_id=artists_raw[0].get("browseId") or artist,
+                provider=self.instance_id,
+                name=artist,
+            )
+        ]
+        thumb = self._best_thumb(raw)
+        if thumb:
+            track.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        return track
+
+    async def search(
+        self,
+        search_query: str,
+        media_types: list[MediaType] | None = None,
+        limit: int = 20,
+    ) -> SearchResults:
+        """Recherche combinée sur YouTube Music."""
+        types = set(media_types or [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK, MediaType.PLAYLIST])
+        artists: list[Artist] = []
+        albums: list[Album] = []
+        tracks: list[Track] = []
+        playlists: list[Playlist] = []
+
+        if MediaType.ARTIST in types:
+            raw_artists = await asyncio.to_thread(
+                self.yt.search, search_query, filter="artists", limit=min(limit, 10)
+            )
+            for item in raw_artists:
+                bid = item.get("browseId")
+                name = item.get("artist") or item.get("title")
+                if bid and name:
+                    art = Artist(item_id=bid, provider=self.instance_id, name=name)
+                    thumb = self._best_thumb(item)
+                    if thumb:
+                        art.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    artists.append(art)
+
+        if MediaType.TRACK in types:
+            raw_songs = await asyncio.to_thread(
+                self.yt.search, search_query, filter="songs", limit=limit
+            )
+            for item in raw_songs:
+                parsed = self._parse_track(item)
+                if parsed:
+                    tracks.append(parsed)
+
+        if MediaType.ALBUM in types:
+            raw_albums = await asyncio.to_thread(
+                self.yt.search, search_query, filter="albums", limit=min(limit, 20)
+            )
+            for item in raw_albums:
+                bid = item.get("browseId")
+                title = item.get("title")
+                if bid and title:
+                    alb = Album(item_id=bid, provider=self.instance_id, name=title)
+                    thumb = self._best_thumb(item)
+                    if thumb:
+                        alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    albums.append(alb)
+
+        if MediaType.PLAYLIST in types:
+            raw_pl = await asyncio.to_thread(
+                self.yt.search, search_query, filter="playlists", limit=min(limit, 15)
+            )
+            for item in raw_pl:
+                bid = item.get("browseId")
+                title = item.get("title")
+                if bid and title:
+                    pl = Playlist(item_id=bid, provider=self.instance_id, name=title)
+                    thumb = self._best_thumb(item)
+                    if thumb:
+                        pl.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    playlists.append(pl)
+
+        return SearchResults(artists=artists, albums=albums, tracks=tracks, playlists=playlists)
+
+    async def get_artist(self, prov_artist_id: str) -> Artist:
+        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        art = Artist(
+            item_id=prov_artist_id,
+            provider=self.instance_id,
+            name=raw.get("name", "Artiste"),
+        )
+        thumb = self._best_thumb(raw)
+        if thumb:
+            art.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        return art
+
+    async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
+        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        albums: list[Album] = []
+        for item in (raw.get("albums") or {}).get("results", []):
+            bid = item.get("browseId")
+            title = item.get("title")
+            if bid and title:
+                alb = Album(item_id=bid, provider=self.instance_id, name=title)
+                thumb = self._best_thumb(item)
+                if thumb:
+                    alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                albums.append(alb)
+        return albums
+
+    async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
+        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        artist_name = raw.get("name", "Inconnu")
+        tracks: list[Track] = []
+        for item in (raw.get("songs") or {}).get("results", []):
+            parsed = self._parse_track(item, fallback_artist=artist_name)
+            if parsed:
+                tracks.append(parsed)
+        return tracks
+
+    async def get_album(self, prov_album_id: str) -> Album:
+        raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
+        alb = Album(
+            item_id=prov_album_id,
+            provider=self.instance_id,
+            name=raw.get("title", "Album"),
+        )
+        thumb = self._best_thumb(raw)
+        if thumb:
+            alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        return alb
+
+    async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
+        raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
+        album_artist = (raw.get("artists") or [{}])[0].get("name", "Inconnu")
+        tracks: list[Track] = []
+        for item in raw.get("tracks") or []:
+            parsed = self._parse_track(item, fallback_artist=album_artist)
+            if parsed:
+                if not parsed.metadata.images:
+                    thumb = self._best_thumb(raw)
+                    if thumb:
+                        parsed.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                tracks.append(parsed)
+        return tracks
+
+    def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str]:
+        ydl_opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+        }
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            stream_url = info.get("url")
+            if not stream_url and info.get("requested_formats"):
+                stream_url = info["requested_formats"][0].get("url")
+            abr = int(info.get("abr") or 128)
+            ext = info.get("ext") or "m4a"
+            return stream_url, abr, ext
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Résout l'URL audio à la demande au moment de la lecture."""
+        stream_url, abr, ext = await asyncio.to_thread(self._extract_stream_url_sync, item_id)
+        content_type = ContentType.AAC if ext in {"m4a", "aac"} else ContentType.MP3
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(
+                content_type=content_type,
+                sample_rate=44100,
+                bit_rate=abr,
+                channels=2,
+            ),
+            stream_type="url",
+            path=stream_url,
+            can_seek=True,
+        )
