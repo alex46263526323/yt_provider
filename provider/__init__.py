@@ -433,7 +433,7 @@ class YTMusicStreamProvider(MusicProvider):
             raise RuntimeError(f"Extraction audio impossible pour {video_id}: {msg}") from err
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Résout l'URL audio à la demande au moment de la lecture."""
+        """Prépare les détails du flux personnalisé (seek géré par get_audio_stream)."""
         stream_url, abr, ext, duration = await asyncio.to_thread(
             self._extract_stream_url_sync, item_id
         )
@@ -442,14 +442,63 @@ class YTMusicStreamProvider(MusicProvider):
             provider=self.instance_id,
             item_id=item_id,
             audio_format=AudioFormat(
-                content_type=content_type,
+                content_type=ContentType.WAV,
                 sample_rate=44100,
-                bit_rate=abr,
+                bit_rate=1411,
                 channels=2,
             ),
-            stream_type=StreamType.HTTP,
+            stream_type=StreamType.CUSTOM,
             path=stream_url,
             duration=duration,
             can_seek=True,
+            data={"url": stream_url, "ext": ext, "source_abr": abr},
         )
+
+    async def get_audio_stream(
+        self,
+        streamdetails: StreamDetails,
+        seek_position: int = 0,
+    ):
+        """Génère le flux audio PCM/WAV à partir de seek_position (en secondes)."""
+        source_url = (streamdetails.data or {}).get("url") or streamdetails.path
+        if not source_url:
+            source_url, _, _, _ = await asyncio.to_thread(
+                self._extract_stream_url_sync, str(streamdetails.item_id)
+            )
+
+        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
+        if seek_position and seek_position > 0:
+            cmd.extend(["-ss", str(int(seek_position))])
+        cmd.extend([
+            "-i",
+            source_url,
+            "-vn",
+            "-ac",
+            "2",
+            "-ar",
+            "44100",
+            "-f",
+            "wav",
+            "pipe:1",
+        ])
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        chunk_size = 65536
+        try:
+            while True:
+                if proc.stdout is None:
+                    break
+                chunk = await proc.stdout.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
 
