@@ -111,28 +111,30 @@ class YTMusicStreamProvider(MusicProvider):
             return right.strip(), left.strip()
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
-    def _parse_duration_seconds(self, raw_duration: object) -> int | None:
-        """Convertit une durée (secondes, int/float ou chaîne 'MM:SS' / 'HH:MM:SS') en secondes."""
+    def _parse_duration_float(self, raw_duration: object) -> float:
+        """Convertit une durée en float (secondes), avec 0.0 en repli (jamais None)."""
         if raw_duration is None:
-            return None
+            return 0.0
         if isinstance(raw_duration, (int, float)):
-            val = int(raw_duration)
-            return val if val > 0 else None
+            val = float(raw_duration)
+            return val if val > 0 else 0.0
         if isinstance(raw_duration, str):
             s = raw_duration.strip()
             if not s:
-                return None
-            if s.isdigit():
-                val = int(s)
-                return val if val > 0 else None
+                return 0.0
+            try:
+                val = float(s)
+                return val if val > 0 else 0.0
+            except ValueError:
+                pass
             parts = [p.strip() for p in s.split(":") if p.strip().isdigit()]
             if not parts:
-                return None
-            total = 0
+                return 0.0
+            total = 0.0
             for part in parts:
-                total = total * 60 + int(part)
-            return total if total > 0 else None
-        return None
+                total = total * 60.0 + float(part)
+            return total if total > 0 else 0.0
+        return 0.0
 
     def _is_valid_ytm_artist_id(self, artist_id: str) -> bool:
         return bool(artist_id) and (
@@ -148,7 +150,7 @@ class YTMusicStreamProvider(MusicProvider):
         raw_artist = first_artist.get("name") or fallback_artist
         title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
         artist_id = str(first_artist.get("browseId") or artist)
-        duration = self._parse_duration_seconds(
+        duration = self._parse_duration_float(
             raw.get("duration_seconds") or raw.get("length") or raw.get("duration")
         )
 
@@ -382,7 +384,7 @@ class YTMusicStreamProvider(MusicProvider):
             title = video_details.get("title") or f"Titre {prov_track_id}"
             artist = video_details.get("author") or "Artiste inconnu"
             title, artist = self._clean_title_artist(title, artist)
-            duration = self._parse_duration_seconds(
+            duration = self._parse_duration_float(
                 video_details.get("lengthSeconds") or video_details.get("duration")
             )
 
@@ -424,7 +426,7 @@ class YTMusicStreamProvider(MusicProvider):
         except Exception as err:
             raise RuntimeError(f"Échec get_track({prov_track_id}): {err}") from err
 
-    def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str, int | None]:
+    def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str, float]:
         ydl_opts = {
             "format": "bestaudio[ext=m4a]/bestaudio/best",
             "quiet": True,
@@ -445,7 +447,7 @@ class YTMusicStreamProvider(MusicProvider):
                     raise RuntimeError("Aucune URL audio trouvée dans la réponse yt-dlp")
                 abr = int(info.get("abr") or 128)
                 ext = (info.get("ext") or "m4a").lower()
-                duration = self._parse_duration_seconds(info.get("duration"))
+                duration = self._parse_duration_float(info.get("duration"))
                 return stream_url, abr, ext, duration
         except Exception as err:
             msg = str(err).strip() or err.__class__.__name__
