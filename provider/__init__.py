@@ -432,20 +432,3 @@ class YTMusicStreamProvider(MusicProvider):
             can_seek=True,
         )
 
-    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Résout l'URL audio à la demande au moment de la lecture."""
-        stream_url, abr, ext = await asyncio.to_thread(self._extract_stream_url_sync, item_id)
-        content_type = ContentType.AAC if ext in {"m4a", "aac"} else ContentType.MP3
-        return StreamDetails(
-            provider=self.instance_id,
-            item_id=item_id,
-            audio_format=AudioFormat(
-                content_type=content_type,
-                sample_rate=44100,
-                bit_rate=abr,
-                channels=2,
-            ),
-            stream_type=StreamType.HTTP,
-            path=stream_url,
-            can_seek=True,
-        )
