@@ -1,5 +1,5 @@
 from __future__ import annotations
-
+import subprocess
 import asyncio
 from typing import TYPE_CHECKING
 
@@ -459,7 +459,7 @@ class YTMusicStreamProvider(MusicProvider):
         streamdetails: StreamDetails,
         seek_position: int = 0,
     ):
-        """Génère le flux audio PCM/WAV à partir de seek_position (en secondes)."""
+        """Génère le flux audio WAV via ffmpeg en évitant les erreurs de transport asyncio inter-thread."""
         source_url = (streamdetails.data or {}).get("url") or streamdetails.path
         if not source_url:
             source_url, _, _, _ = await asyncio.to_thread(
@@ -482,23 +482,38 @@ class YTMusicStreamProvider(MusicProvider):
             "pipe:1",
         ])
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        def _start_proc() -> subprocess.Popen[bytes]:
+            return subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
 
-        chunk_size = 65536
+        def _read_chunk(proc: subprocess.Popen[bytes], size: int = 65536) -> bytes:
+            if proc.stdout is None:
+                return b""
+            return proc.stdout.read(size)
+
+        def _close_proc(proc: subprocess.Popen[bytes]) -> None:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+        proc = await asyncio.to_thread(_start_proc)
         try:
             while True:
-                if proc.stdout is None:
-                    break
-                chunk = await proc.stdout.read(chunk_size)
+                chunk = await asyncio.to_thread(_read_chunk, proc, 65536)
                 if not chunk:
                     break
                 yield chunk
         finally:
-            if proc.returncode is None:
-                proc.kill()
-            await proc.wait()
-
+            await asyncio.to_thread(_close_proc, proc)
