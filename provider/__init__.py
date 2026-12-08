@@ -384,7 +384,7 @@ class YTMusicStreamProvider(MusicProvider):
         except Exception as err:
             raise RuntimeError(f"Échec get_track({prov_track_id}): {err}") from err
 
-    def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str]:
+    def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str, int | None]:
         ydl_opts = {
             "format": "bestaudio[ext=m4a]/bestaudio/best",
             "quiet": True,
@@ -405,10 +405,32 @@ class YTMusicStreamProvider(MusicProvider):
                     raise RuntimeError("Aucune URL audio trouvée dans la réponse yt-dlp")
                 abr = int(info.get("abr") or 128)
                 ext = (info.get("ext") or "m4a").lower()
-                return stream_url, abr, ext
+                duration = self._parse_duration_seconds(info.get("duration"))
+                return stream_url, abr, ext, duration
         except Exception as err:
             msg = str(err).strip() or err.__class__.__name__
             raise RuntimeError(f"Extraction audio impossible pour {video_id}: {msg}") from err
+
+    async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Résout l'URL audio à la demande au moment de la lecture."""
+        stream_url, abr, ext, duration = await asyncio.to_thread(
+            self._extract_stream_url_sync, item_id
+        )
+        content_type = ContentType.AAC if ext in {"m4a", "aac"} else ContentType.MP3
+        return StreamDetails(
+            provider=self.instance_id,
+            item_id=item_id,
+            audio_format=AudioFormat(
+                content_type=content_type,
+                sample_rate=44100,
+                bit_rate=abr,
+                channels=2,
+            ),
+            stream_type=StreamType.HTTP,
+            path=stream_url,
+            duration=duration,
+            can_seek=True,
+        )
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Résout l'URL audio à la demande au moment de la lecture."""
