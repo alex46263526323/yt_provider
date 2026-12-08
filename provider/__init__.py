@@ -110,6 +110,23 @@ class YTMusicStreamProvider(MusicProvider):
             return right.strip(), left.strip()
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
+    def _parse_duration_seconds(self, raw_duration: object) -> int | None:
+        """Convertit une durée (secondes, int/float ou chaîne 'MM:SS' / 'HH:MM:SS') en secondes."""
+        if raw_duration is None:
+            return None
+        if isinstance(raw_duration, (int, float)):
+            val = int(raw_duration)
+            return val if val > 0 else None
+        if isinstance(raw_duration, str):
+            parts = [p.strip() for p in raw_duration.split(":") if p.strip().isdigit()]
+            if not parts:
+                return None
+            total = 0
+            for part in parts:
+                total = total * 60 + int(part)
+            return total if total > 0 else None
+        return None
+    
     def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
         if not video_id:
@@ -120,10 +137,15 @@ class YTMusicStreamProvider(MusicProvider):
         title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
         artist_id = str(first_artist.get("browseId") or artist)
 
+        duration = self._parse_duration_seconds(
+            raw.get("duration_seconds") or raw.get("length") or raw.get("duration")
+        )
+
         track = Track(
             item_id=str(video_id),
             provider=self.instance_id,
             name=title,
+            duration=duration,
             provider_mappings=self._mapping(
                 video_id, url=f"https://music.youtube.com/watch?v={video_id}"
             ),
