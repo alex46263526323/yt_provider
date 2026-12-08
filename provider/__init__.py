@@ -61,6 +61,8 @@ class YTMusicStreamProvider(MusicProvider):
     ) -> None:
         super().__init__(mass, manifest, config, supported_features)
         self._yt: YTMusic | None = None
+        self._name_to_browse_id: dict[str, str] = {}
+        self._browse_id_to_name: dict[str, str] = {}
 
     async def handle_async_init(self) -> None:
         """Initialise YTMusic dans un thread séparé."""
@@ -79,6 +81,61 @@ class YTMusicStreamProvider(MusicProvider):
     ) -> tuple[ConfigEntry, ...]:
         """Aucune configuration requise."""
         return ()
+
+    def _remember_artist(self, name: str | None, browse_id: str | None) -> None:
+        clean_name = (name or "").strip()
+        clean_id = (browse_id or "").strip()
+        if clean_name and clean_id:
+            self._name_to_browse_id[clean_name.lower()] = clean_id
+            self._browse_id_to_name[clean_id] = clean_name
+
+    def _is_browse_id(self, value: str) -> bool:
+        return bool(value) and (
+            value.startswith("UC") or value.startswith("FEmusic_")
+        )
+
+    def _resolve_artist_identity(self, raw_id_or_name: str) -> tuple[str, str | None]:
+        """Retourne (nom_artiste_canonique, browse_id_optionnel)."""
+        val = (raw_id_or_name or "").strip()
+        if not val:
+            return "Artiste inconnu", None
+
+        if self._is_browse_id(val):
+            known_name = self._browse_id_to_name.get(val)
+            return known_name or val, val
+
+        cached_id = self._name_to_browse_id.get(val.lower())
+        return val, cached_id
+
+    async def _ensure_browse_id(self, artist_name: str) -> str | None:
+        """Trouve le browseId YouTube Music correspondant à un nom d'artiste."""
+        _, browse_id = self._resolve_artist_identity(artist_name)
+        if browse_id:
+            return browse_id
+
+        try:
+            results = await asyncio.to_thread(
+                self.yt.search, artist_name, filter="artists", limit=5
+            )
+        except Exception:
+            return None
+
+        for item in results or []:
+            bid = (item.get("browseId") or "").strip()
+            found_name = (item.get("artist") or item.get("title") or "").strip()
+            if bid and found_name:
+                self._remember_artist(found_name, bid)
+                if found_name.lower() == artist_name.lower():
+                    return bid
+
+        for item in results or []:
+            bid = (item.get("browseId") or "").strip()
+            found_name = (item.get("artist") or item.get("title") or "").strip()
+            if bid:
+                self._remember_artist(found_name or artist_name, bid)
+                return bid
+
+        return None
 
     def _mapping(self, item_id: str, url: str | None = None) -> set[ProviderMapping]:
         return {
@@ -136,10 +193,24 @@ class YTMusicStreamProvider(MusicProvider):
             return total if total > 0 else 0.0
         return 0.0
 
-    def _is_valid_ytm_artist_id(self, artist_id: str) -> bool:
-        return bool(artist_id) and (
-            artist_id.startswith("UC") or artist_id.startswith("FEmusic_")
+    def _build_artist_item(
+        self,
+        artist_name: str,
+        browse_id: str | None = None,
+        images: list[MediaItemImage] | None = None,
+    ) -> Artist:
+        clean_name = (artist_name or "Artiste inconnu").strip()
+        if browse_id:
+            self._remember_artist(clean_name, browse_id)
+        art = Artist(
+            item_id=clean_name,
+            provider=self.instance_id,
+            name=clean_name,
+            provider_mappings=self._mapping(clean_name),
         )
+        if images:
+            art.metadata.images = images
+        return art
 
     def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
@@ -148,8 +219,10 @@ class YTMusicStreamProvider(MusicProvider):
         artists_raw = raw.get("artists") or []
         first_artist = artists_raw[0] if artists_raw and isinstance(artists_raw[0], dict) else {}
         raw_artist = first_artist.get("name") or fallback_artist
-        title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
-        artist_id = str(first_artist.get("browseId") or artist)
+        title, artist_name = self._clean_title_artist(raw.get("title", ""), raw_artist)
+        browse_id = first_artist.get("browseId")
+        self._remember_artist(artist_name, browse_id)
+
         duration = self._parse_duration_float(
             raw.get("duration_seconds") or raw.get("length") or raw.get("duration")
         )
@@ -164,11 +237,10 @@ class YTMusicStreamProvider(MusicProvider):
             ),
         )
         track.artists = [
-            Artist(
-                item_id=artist_id,
-                provider=self.instance_id,
-                name=artist,
-                provider_mappings=self._mapping(artist_id),
+            self._build_artist_item(
+                artist_name=artist_name,
+                browse_id=browse_id,
+                images=self._images(raw),
             )
         ]
         imgs = self._images(raw)
@@ -196,19 +268,17 @@ class YTMusicStreamProvider(MusicProvider):
             raw_artists = await asyncio.to_thread(
                 self.yt.search, search_query, filter="artists", limit=min(limit, 15)
             )
+            seen_names: set[str] = set()
             for item in raw_artists or []:
                 bid = item.get("browseId")
-                name = item.get("artist") or item.get("title")
-                if bid and name:
-                    art = Artist(
-                        item_id=str(bid),
-                        provider=self.instance_id,
-                        name=name,
-                        provider_mappings=self._mapping(bid),
+                name = (item.get("artist") or item.get("title") or "").strip()
+                if name and name.lower() not in seen_names:
+                    seen_names.add(name.lower())
+                    art = self._build_artist_item(
+                        artist_name=name,
+                        browse_id=bid,
+                        images=self._images(item),
                     )
-                    imgs = self._images(item)
-                    if imgs:
-                        art.metadata.images = imgs
                     artists.append(art)
 
         if MediaType.TRACK in types:
@@ -234,6 +304,12 @@ class YTMusicStreamProvider(MusicProvider):
                         name=title,
                         provider_mappings=self._mapping(bid),
                     )
+                    alb_artists = item.get("artists") or []
+                    if alb_artists and isinstance(alb_artists[0], dict):
+                        a_name = (alb_artists[0].get("name") or "").strip()
+                        a_bid = alb_artists[0].get("browseId")
+                        if a_name:
+                            alb.artists = [self._build_artist_item(a_name, a_bid)]
                     imgs = self._images(item)
                     if imgs:
                         alb.metadata.images = imgs
@@ -261,40 +337,39 @@ class YTMusicStreamProvider(MusicProvider):
         return SearchResults(artists=artists, albums=albums, tracks=tracks, playlists=playlists)
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        if not self._is_valid_ytm_artist_id(prov_artist_id):
-            return Artist(
-                item_id=prov_artist_id or "Artiste inconnu",
-                provider=self.instance_id,
-                name=prov_artist_id or "Artiste inconnu",
-                provider_mappings=self._mapping(prov_artist_id or "Artiste inconnu"),
-            )
-        try:
-            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
-        except Exception:
-            return Artist(
-                item_id=prov_artist_id,
-                provider=self.instance_id,
-                name=prov_artist_id,
-                provider_mappings=self._mapping(prov_artist_id),
-            )
-        art = Artist(
-            item_id=str(prov_artist_id),
-            provider=self.instance_id,
-            name=raw.get("name", "Artiste"),
-            provider_mappings=self._mapping(prov_artist_id),
+        canonical_name, browse_id = self._resolve_artist_identity(prov_artist_id)
+        if not browse_id:
+            browse_id = await self._ensure_browse_id(canonical_name)
+
+        images: list[MediaItemImage] = []
+        resolved_name = canonical_name
+        if browse_id:
+            try:
+                raw = await asyncio.to_thread(self.yt.get_artist, browse_id)
+                resolved_name = (raw.get("name") or canonical_name).strip()
+                images = self._images(raw)
+            except Exception:
+                pass
+
+        return self._build_artist_item(
+            artist_name=resolved_name,
+            browse_id=browse_id,
+            images=images,
         )
-        imgs = self._images(raw)
-        if imgs:
-            art.metadata.images = imgs
-        return art
 
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        if not self._is_valid_ytm_artist_id(prov_artist_id):
+        canonical_name, browse_id = self._resolve_artist_identity(prov_artist_id)
+        if not browse_id:
+            browse_id = await self._ensure_browse_id(canonical_name)
+        if not browse_id:
             return []
+
         try:
-            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+            raw = await asyncio.to_thread(self.yt.get_artist, browse_id)
         except Exception:
             return []
+
+        artist_name = (raw.get("name") or canonical_name).strip()
         albums: list[Album] = []
         for item in (raw.get("albums") or {}).get("results", []):
             bid = item.get("browseId")
@@ -306,6 +381,7 @@ class YTMusicStreamProvider(MusicProvider):
                     name=title,
                     provider_mappings=self._mapping(bid),
                 )
+                alb.artists = [self._build_artist_item(artist_name, browse_id)]
                 imgs = self._images(item)
                 if imgs:
                     alb.metadata.images = imgs
@@ -313,13 +389,18 @@ class YTMusicStreamProvider(MusicProvider):
         return albums
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        if not self._is_valid_ytm_artist_id(prov_artist_id):
+        canonical_name, browse_id = self._resolve_artist_identity(prov_artist_id)
+        if not browse_id:
+            browse_id = await self._ensure_browse_id(canonical_name)
+        if not browse_id:
             return []
+
         try:
-            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+            raw = await asyncio.to_thread(self.yt.get_artist, browse_id)
         except Exception:
             return []
-        artist_name = raw.get("name", "Artiste inconnu")
+
+        artist_name = (raw.get("name") or canonical_name).strip()
         tracks: list[Track] = []
         for item in (raw.get("songs") or {}).get("results", []):
             parsed = self._parse_track(item, fallback_artist=artist_name)
@@ -329,12 +410,15 @@ class YTMusicStreamProvider(MusicProvider):
 
     async def get_album(self, prov_album_id: str) -> Album:
         raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
+        album_artist = ((raw.get("artists") or [{}])[0]).get("name") or "Artiste inconnu"
+        album_artist_id = ((raw.get("artists") or [{}])[0]).get("browseId")
         alb = Album(
             item_id=str(prov_album_id),
             provider=self.instance_id,
             name=raw.get("title", "Album"),
             provider_mappings=self._mapping(prov_album_id),
         )
+        alb.artists = [self._build_artist_item(album_artist, album_artist_id)]
         imgs = self._images(raw)
         if imgs:
             alb.metadata.images = imgs
@@ -342,7 +426,7 @@ class YTMusicStreamProvider(MusicProvider):
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
-        album_artist = ((raw.get("artists") or [{}])[0]).get("name", "Artiste inconnu")
+        album_artist = ((raw.get("artists") or [{}])[0]).get("name") or "Artiste inconnu"
         tracks: list[Track] = []
         for item in raw.get("tracks") or []:
             parsed = self._parse_track(item, fallback_artist=album_artist)
@@ -384,6 +468,7 @@ class YTMusicStreamProvider(MusicProvider):
             title = video_details.get("title") or f"Titre {prov_track_id}"
             artist = video_details.get("author") or "Artiste inconnu"
             title, artist = self._clean_title_artist(title, artist)
+            channel_id = video_details.get("channelId")
             duration = self._parse_duration_float(
                 video_details.get("lengthSeconds") or video_details.get("duration")
             )
@@ -412,14 +497,7 @@ class YTMusicStreamProvider(MusicProvider):
                     url=f"https://music.youtube.com/watch?v={prov_track_id}",
                 ),
             )
-            track.artists = [
-                Artist(
-                    item_id=artist,
-                    provider=self.instance_id,
-                    name=artist,
-                    provider_mappings=self._mapping(artist),
-                )
-            ]
+            track.artists = [self._build_artist_item(artist, channel_id)]
             if images:
                 track.metadata.images = images
             return track
