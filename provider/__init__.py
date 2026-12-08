@@ -478,17 +478,30 @@ class YTMusicHubGatewayProvider(MusicProvider):
 
     # --- STREAMING FLAC DÉLÉGUÉ À UBUNTU ---
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Retourne l'URL du flux FLAC géré par le serveur Ubuntu."""
+        """Retourne les détails du flux FLAC avec can_seek adapté à l'état du fichier sur Ubuntu."""
         vid = str(item_id).strip()
+        encoded_vid = quote(vid, safe="")
+
         duration = 0.0
-        meta = await self._get_json(f"/track/{quote(vid, safe='')}")
+        meta = await self._get_json(f"/track/{encoded_vid}")
         if isinstance(meta, dict):
             duration = float(meta.get("duration") or 0.0)
 
-        # Déclenche une synchro non bloquante pour maintenir à jour l'état bibliothèque/dislikes
+        # Déclenche une synchro non bloquante de la bibliothèque/dislikes
         asyncio.create_task(self.sync_library_state())
 
-        stream_url = f"{self.hub_url}/stream/{quote(vid, safe='')}"
+        # Vérifie si le fichier FLAC complet est déjà prêt (jusqu'à 4s d'attente si téléchargement actif)
+        is_ready = False
+        for _ in range(8):
+            status_data = await self._get_json(f"/track/{encoded_vid}/status")
+            if isinstance(status_data, dict) and status_data.get("ready"):
+                is_ready = True
+                break
+            if isinstance(status_data, dict) and not status_data.get("downloading"):
+                break
+            await asyncio.sleep(0.5)
+
+        stream_url = f"{self.hub_url}/stream/{encoded_vid}"
         return StreamDetails(
             provider=self.instance_id,
             item_id=vid,
@@ -501,5 +514,5 @@ class YTMusicHubGatewayProvider(MusicProvider):
             stream_type=StreamType.HTTP,
             path=stream_url,
             duration=duration,
-            can_seek=True,
+            can_seek=is_ready,
         )
