@@ -316,24 +316,77 @@ class YTMusicStreamProvider(MusicProvider):
                 tracks.append(parsed)
         return tracks
 
+    async def get_track(self, prov_track_id: str) -> Track:
+        """Récupère les détails d'un morceau à partir de son ID vidéo."""
+        try:
+            details = await asyncio.to_thread(self.yt.get_song, prov_track_id)
+            video_details = details.get("videoDetails") or {}
+            title = video_details.get("title") or f"Titre {prov_track_id}"
+            artist = video_details.get("author") or "Artiste inconnu"
+            title, artist = self._clean_title_artist(title, artist)
+
+            thumbs = (video_details.get("thumbnail") or {}).get("thumbnails") or []
+            images: list[MediaItemImage] = []
+            for thumb in reversed(thumbs):
+                if isinstance(thumb, dict) and thumb.get("url"):
+                    images.append(
+                        MediaItemImage(
+                            type=ImageType.THUMB,
+                            path=thumb["url"],
+                            provider=self.instance_id,
+                            remotely_accessible=True,
+                        )
+                    )
+                    break
+
+            track = Track(
+                item_id=str(prov_track_id),
+                provider=self.instance_id,
+                name=title,
+                provider_mappings=self._mapping(
+                    prov_track_id,
+                    url=f"https://music.youtube.com/watch?v={prov_track_id}",
+                ),
+            )
+            track.artists = [
+                Artist(
+                    item_id=artist,
+                    provider=self.instance_id,
+                    name=artist,
+                    provider_mappings=self._mapping(artist),
+                )
+            ]
+            if images:
+                track.metadata.images = images
+            return track
+        except Exception as err:
+            raise RuntimeError(f"Échec get_track({prov_track_id}): {err}") from err
+
     def _extract_stream_url_sync(self, video_id: str) -> tuple[str, int, str]:
         ydl_opts = {
             "format": "bestaudio[ext=m4a]/bestaudio/best",
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "nocheckcertificate": True,
         }
         url = f"https://www.youtube.com/watch?v={video_id}"
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            stream_url = info.get("url")
-            if not stream_url and info.get("requested_formats"):
-                stream_url = info["requested_formats"][0].get("url")
-            if not stream_url:
-                raise RuntimeError(f"Impossible d'extraire le flux pour {video_id}")
-            abr = int(info.get("abr") or 128)
-            ext = (info.get("ext") or "m4a").lower()
-            return stream_url, abr, ext
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not info:
+                    raise RuntimeError("Aucune métadonnée retournée par yt-dlp")
+                stream_url = info.get("url")
+                if not stream_url and info.get("requested_formats"):
+                    stream_url = info["requested_formats"][0].get("url")
+                if not stream_url:
+                    raise RuntimeError("Aucune URL audio trouvée dans la réponse yt-dlp")
+                abr = int(info.get("abr") or 128)
+                ext = (info.get("ext") or "m4a").lower()
+                return stream_url, abr, ext
+        except Exception as err:
+            msg = str(err).strip() or err.__class__.__name__
+            raise RuntimeError(f"Extraction audio impossible pour {video_id}: {msg}") from err
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Résout l'URL audio à la demande au moment de la lecture."""
