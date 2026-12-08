@@ -111,14 +111,19 @@ class YTMusicStreamProvider(MusicProvider):
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
     def _parse_duration_seconds(self, raw_duration: object) -> int | None:
-        """Convertit une durée (secondes, int/float ou chaîne 'MM:SS' / 'HH:MM:SS') en secondes."""
         if raw_duration is None:
             return None
         if isinstance(raw_duration, (int, float)):
             val = int(raw_duration)
             return val if val > 0 else None
         if isinstance(raw_duration, str):
-            parts = [p.strip() for p in raw_duration.split(":") if p.strip().isdigit()]
+            s = raw_duration.strip()
+            if not s:
+                return None
+            if s.isdigit():
+                val = int(s)
+                return val if val > 0 else None
+            parts = [p.strip() for p in s.split(":") if p.strip().isdigit()]
             if not parts:
                 return None
             total = 0
@@ -248,7 +253,23 @@ class YTMusicStreamProvider(MusicProvider):
         return SearchResults(artists=artists, albums=albums, tracks=tracks, playlists=playlists)
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        # Si ce n'est pas un browseId YTMusic (ex: nom brut), on évite l'appel HTTP 400
+        if not prov_artist_id or " " in prov_artist_id:
+            return Artist(
+                item_id=prov_artist_id or "Artiste inconnu",
+                provider=self.instance_id,
+                name=prov_artist_id or "Artiste inconnu",
+                provider_mappings=self._mapping(prov_artist_id or "Artiste inconnu"),
+            )
+        try:
+            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        except Exception:
+            return Artist(
+                item_id=prov_artist_id,
+                provider=self.instance_id,
+                name=prov_artist_id,
+                provider_mappings=self._mapping(prov_artist_id),
+            )
         art = Artist(
             item_id=str(prov_artist_id),
             provider=self.instance_id,
@@ -429,6 +450,6 @@ class YTMusicStreamProvider(MusicProvider):
             stream_type=StreamType.HTTP,
             path=stream_url,
             duration=duration,
-            can_seek=True,
+            can_seek=False,
         )
 
