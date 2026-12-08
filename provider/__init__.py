@@ -450,6 +450,6 @@ class YTMusicStreamProvider(MusicProvider):
             stream_type=StreamType.HTTP,
             path=stream_url,
             duration=duration,
-            can_seek=False,
+            can_seek=True,
         )
 
