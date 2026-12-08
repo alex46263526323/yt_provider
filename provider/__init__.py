@@ -10,6 +10,7 @@ from music_assistant_models.media_items import (
     Artist,
     AudioFormat,
     Playlist,
+    ProviderMapping,
     SearchResults,
     Track,
 )
@@ -85,6 +86,16 @@ class YTMusicStreamProvider(MusicProvider):
             return right.strip(), left.strip()
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
+    def _make_mapping(self, item_id: str, url: str | None = None) -> set[ProviderMapping]:
+        return {
+            ProviderMapping(
+                item_id=item_id,
+                provider_domain=self.domain,
+                provider_instance=self.instance_id,
+                url=url,
+            )
+        }
+
     def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
         if not video_id:
@@ -93,23 +104,22 @@ class YTMusicStreamProvider(MusicProvider):
         first_artist = artists_raw[0] if artists_raw and isinstance(artists_raw[0], dict) else {}
         raw_artist = first_artist.get("name") or fallback_artist
         title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
+        artist_id = first_artist.get("browseId") or artist
 
         track = Track(
             item_id=video_id,
             provider=self.instance_id,
             name=title,
-            provider_mappings={
-                self.instance_id: {
-                    "item_id": video_id,
-                    "url": f"https://music.youtube.com/watch?v={video_id}",
-                }
-            },
+            provider_mappings=self._make_mapping(
+                video_id, url=f"https://music.youtube.com/watch?v={video_id}"
+            ),
         )
         track.artists = [
             Artist(
-                item_id=first_artist.get("browseId") or artist,
+                item_id=artist_id,
                 provider=self.instance_id,
                 name=artist,
+                provider_mappings=self._make_mapping(artist_id),
             )
         ]
         thumb = self._best_thumb(raw)
