@@ -28,7 +28,6 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.ARTIST_TOPTRACKS,
-    ProviderFeature.PLAYLIST_TRACKS,
 }
 
 
