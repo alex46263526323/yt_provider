@@ -548,7 +548,7 @@ class YTMusicStreamProvider(MusicProvider):
             stream_type=StreamType.CUSTOM,
             path=stream_url,
             duration=duration,
-            can_seek=True,
+            can_seek=False,
             data={"url": stream_url, "ext": ext, "source_abr": abr},
         )
 
