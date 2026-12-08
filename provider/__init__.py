@@ -4,7 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import yt_dlp
-from music_assistant_models.enums import ContentType, MediaType, ProviderFeature
+from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -19,7 +19,7 @@ from ytmusicapi import YTMusic
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
-    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.config_entries import ConfigEntry, ConfigValueType, ProviderConfig
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -28,6 +28,7 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.ARTIST_TOPTRACKS,
+    ProviderFeature.PLAYLIST_TRACKS,
 }
 
 
@@ -35,13 +36,13 @@ async def setup(
     mass: MusicAssistant,
     manifest: ProviderManifest,
     config: ProviderConfig,
-) -> CustomYTStreamProvider:
-    """Initialise l'instance du provider."""
-    return CustomYTStreamProvider(mass, manifest, config, SUPPORTED_FEATURES)
+) -> YTMusicStreamProvider:
+    """Initialise le fournisseur."""
+    return YTMusicStreamProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
-class CustomYTStreamProvider(MusicProvider):
-    """Provider musical branché sur ytmusicapi et yt-dlp."""
+class YTMusicStreamProvider(MusicProvider):
+    """Fournisseur musical en streaming à la demande basé sur YouTube Music."""
 
     def __init__(
         self,
@@ -54,7 +55,7 @@ class CustomYTStreamProvider(MusicProvider):
         self._yt: YTMusic | None = None
 
     async def handle_async_init(self) -> None:
-        """Initialise YTMusic sans bloquer la boucle asyncio."""
+        """Initialise YTMusic dans un thread séparé."""
         self._yt = await asyncio.to_thread(YTMusic)
 
     @property
@@ -63,25 +64,37 @@ class CustomYTStreamProvider(MusicProvider):
             self._yt = YTMusic()
         return self._yt
 
+    async def get_config_entries(
+        self,
+        action: str | None = None,
+        values: dict[str, ConfigValueType] | None = None,
+    ) -> tuple[ConfigEntry, ...]:
+        """Aucune configuration requise."""
+        return ()
+
     def _best_thumb(self, item: dict) -> str | None:
         thumbs = item.get("thumbnails")
         if thumbs and isinstance(thumbs, list):
-            return thumbs[-1].get("url")
+            for thumb in reversed(thumbs):
+                if isinstance(thumb, dict) and thumb.get("url"):
+                    return thumb["url"]
         return None
 
-    def _repair_title_artist(self, title: str, artist: str) -> tuple[str, str]:
+    def _clean_title_artist(self, title: str, artist: str) -> tuple[str, str]:
         if (not artist or artist.lower() in {"inconnu", "unknown"}) and " - " in title:
             left, right = title.split(" - ", 1)
             return right.strip(), left.strip()
-        return title.strip(), artist.strip()
+        return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
-    def _parse_track(self, raw: dict, fallback_artist: str = "Inconnu") -> Track | None:
+    def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
         if not video_id:
             return None
         artists_raw = raw.get("artists") or []
-        raw_artist = artists_raw[0].get("name") if artists_raw else fallback_artist
-        title, artist = self._repair_title_artist(raw.get("title", ""), raw_artist)
+        first_artist = artists_raw[0] if artists_raw and isinstance(artists_raw[0], dict) else {}
+        raw_artist = first_artist.get("name") or fallback_artist
+        title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
+
         track = Track(
             item_id=video_id,
             provider=self.instance_id,
@@ -95,7 +108,7 @@ class CustomYTStreamProvider(MusicProvider):
         )
         track.artists = [
             Artist(
-                item_id=artists_raw[0].get("browseId") or artist,
+                item_id=first_artist.get("browseId") or artist,
                 provider=self.instance_id,
                 name=artist,
             )
@@ -109,10 +122,13 @@ class CustomYTStreamProvider(MusicProvider):
         self,
         search_query: str,
         media_types: list[MediaType] | None = None,
-        limit: int = 20,
+        limit: int = 25,
     ) -> SearchResults:
-        """Recherche combinée sur YouTube Music."""
-        types = set(media_types or [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK, MediaType.PLAYLIST])
+        """Recherche artistes, albums, titres et playlists."""
+        types = set(
+            media_types
+            or [MediaType.ARTIST, MediaType.ALBUM, MediaType.TRACK, MediaType.PLAYLIST]
+        )
         artists: list[Artist] = []
         albums: list[Album] = []
         tracks: list[Track] = []
@@ -120,9 +136,9 @@ class CustomYTStreamProvider(MusicProvider):
 
         if MediaType.ARTIST in types:
             raw_artists = await asyncio.to_thread(
-                self.yt.search, search_query, filter="artists", limit=min(limit, 10)
+                self.yt.search, search_query, filter="artists", limit=min(limit, 15)
             )
-            for item in raw_artists:
+            for item in raw_artists or []:
                 bid = item.get("browseId")
                 name = item.get("artist") or item.get("title")
                 if bid and name:
@@ -136,16 +152,16 @@ class CustomYTStreamProvider(MusicProvider):
             raw_songs = await asyncio.to_thread(
                 self.yt.search, search_query, filter="songs", limit=limit
             )
-            for item in raw_songs:
+            for item in raw_songs or []:
                 parsed = self._parse_track(item)
                 if parsed:
                     tracks.append(parsed)
 
         if MediaType.ALBUM in types:
             raw_albums = await asyncio.to_thread(
-                self.yt.search, search_query, filter="albums", limit=min(limit, 20)
+                self.yt.search, search_query, filter="albums", limit=min(limit, 25)
             )
-            for item in raw_albums:
+            for item in raw_albums or []:
                 bid = item.get("browseId")
                 title = item.get("title")
                 if bid and title:
@@ -157,9 +173,9 @@ class CustomYTStreamProvider(MusicProvider):
 
         if MediaType.PLAYLIST in types:
             raw_pl = await asyncio.to_thread(
-                self.yt.search, search_query, filter="playlists", limit=min(limit, 15)
+                self.yt.search, search_query, filter="playlists", limit=min(limit, 20)
             )
-            for item in raw_pl:
+            for item in raw_pl or []:
                 bid = item.get("browseId")
                 title = item.get("title")
                 if bid and title:
@@ -199,7 +215,7 @@ class CustomYTStreamProvider(MusicProvider):
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
         raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
-        artist_name = raw.get("name", "Inconnu")
+        artist_name = raw.get("name", "Artiste inconnu")
         tracks: list[Track] = []
         for item in (raw.get("songs") or {}).get("results", []):
             parsed = self._parse_track(item, fallback_artist=artist_name)
@@ -221,7 +237,7 @@ class CustomYTStreamProvider(MusicProvider):
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
         raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
-        album_artist = (raw.get("artists") or [{}])[0].get("name", "Inconnu")
+        album_artist = ((raw.get("artists") or [{}])[0]).get("name", "Artiste inconnu")
         tracks: list[Track] = []
         for item in raw.get("tracks") or []:
             parsed = self._parse_track(item, fallback_artist=album_artist)
@@ -230,6 +246,27 @@ class CustomYTStreamProvider(MusicProvider):
                     thumb = self._best_thumb(raw)
                     if thumb:
                         parsed.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                tracks.append(parsed)
+        return tracks
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        raw = await asyncio.to_thread(self.yt.get_playlist, prov_playlist_id, limit=100)
+        pl = Playlist(
+            item_id=prov_playlist_id,
+            provider=self.instance_id,
+            name=raw.get("title", "Playlist"),
+        )
+        thumb = self._best_thumb(raw)
+        if thumb:
+            pl.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        return pl
+
+    async def get_playlist_tracks(self, prov_playlist_id: str) -> list[Track]:
+        raw = await asyncio.to_thread(self.yt.get_playlist, prov_playlist_id, limit=100)
+        tracks: list[Track] = []
+        for item in raw.get("tracks") or []:
+            parsed = self._parse_track(item)
+            if parsed:
                 tracks.append(parsed)
         return tracks
 
@@ -246,8 +283,10 @@ class CustomYTStreamProvider(MusicProvider):
             stream_url = info.get("url")
             if not stream_url and info.get("requested_formats"):
                 stream_url = info["requested_formats"][0].get("url")
+            if not stream_url:
+                raise RuntimeError(f"Impossible d'extraire le flux pour {video_id}")
             abr = int(info.get("abr") or 128)
-            ext = info.get("ext") or "m4a"
+            ext = (info.get("ext") or "m4a").lower()
             return stream_url, abr, ext
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
@@ -263,7 +302,7 @@ class CustomYTStreamProvider(MusicProvider):
                 bit_rate=abr,
                 channels=2,
             ),
-            stream_type="url",
+            stream_type=StreamType.HTTP,
             path=stream_url,
             can_seek=True,
         )
