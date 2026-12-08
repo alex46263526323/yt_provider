@@ -459,7 +459,7 @@ class YTMusicStreamProvider(MusicProvider):
         streamdetails: StreamDetails,
         seek_position: int = 0,
     ):
-        """Génère le flux audio WAV via ffmpeg en évitant les erreurs de transport asyncio inter-thread."""
+        """Lance un flux ffmpeg démarré à seek_position (en secondes)."""
         source_url = (streamdetails.data or {}).get("url") or streamdetails.path
         if not source_url:
             source_url, _, _, _ = await asyncio.to_thread(
@@ -467,7 +467,7 @@ class YTMusicStreamProvider(MusicProvider):
             )
 
         cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
-        if seek_position and seek_position > 0:
+        if seek_position and int(seek_position) > 0:
             cmd.extend(["-ss", str(int(seek_position))])
         cmd.extend([
             "-i",
