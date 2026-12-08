@@ -1,6 +1,7 @@
 from __future__ import annotations
-import subprocess
+
 import asyncio
+import subprocess
 from typing import TYPE_CHECKING
 
 import yt_dlp
@@ -111,6 +112,7 @@ class YTMusicStreamProvider(MusicProvider):
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
 
     def _parse_duration_seconds(self, raw_duration: object) -> int | None:
+        """Convertit une durée (secondes, int/float ou chaîne 'MM:SS' / 'HH:MM:SS') en secondes."""
         if raw_duration is None:
             return None
         if isinstance(raw_duration, (int, float)):
@@ -131,7 +133,12 @@ class YTMusicStreamProvider(MusicProvider):
                 total = total * 60 + int(part)
             return total if total > 0 else None
         return None
-    
+
+    def _is_valid_ytm_artist_id(self, artist_id: str) -> bool:
+        return bool(artist_id) and (
+            artist_id.startswith("UC") or artist_id.startswith("FEmusic_")
+        )
+
     def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
         if not video_id:
@@ -141,7 +148,6 @@ class YTMusicStreamProvider(MusicProvider):
         raw_artist = first_artist.get("name") or fallback_artist
         title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
         artist_id = str(first_artist.get("browseId") or artist)
-
         duration = self._parse_duration_seconds(
             raw.get("duration_seconds") or raw.get("length") or raw.get("duration")
         )
@@ -253,8 +259,7 @@ class YTMusicStreamProvider(MusicProvider):
         return SearchResults(artists=artists, albums=albums, tracks=tracks, playlists=playlists)
 
     async def get_artist(self, prov_artist_id: str) -> Artist:
-        # Si ce n'est pas un browseId YTMusic (ex: nom brut), on évite l'appel HTTP 400
-        if not prov_artist_id or " " in prov_artist_id:
+        if not self._is_valid_ytm_artist_id(prov_artist_id):
             return Artist(
                 item_id=prov_artist_id or "Artiste inconnu",
                 provider=self.instance_id,
@@ -282,7 +287,12 @@ class YTMusicStreamProvider(MusicProvider):
         return art
 
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
-        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        if not self._is_valid_ytm_artist_id(prov_artist_id):
+            return []
+        try:
+            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        except Exception:
+            return []
         albums: list[Album] = []
         for item in (raw.get("albums") or {}).get("results", []):
             bid = item.get("browseId")
@@ -301,7 +311,12 @@ class YTMusicStreamProvider(MusicProvider):
         return albums
 
     async def get_artist_toptracks(self, prov_artist_id: str) -> list[Track]:
-        raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        if not self._is_valid_ytm_artist_id(prov_artist_id):
+            return []
+        try:
+            raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
+        except Exception:
+            return []
         artist_name = raw.get("name", "Artiste inconnu")
         tracks: list[Track] = []
         for item in (raw.get("songs") or {}).get("results", []):
@@ -367,6 +382,9 @@ class YTMusicStreamProvider(MusicProvider):
             title = video_details.get("title") or f"Titre {prov_track_id}"
             artist = video_details.get("author") or "Artiste inconnu"
             title, artist = self._clean_title_artist(title, artist)
+            duration = self._parse_duration_seconds(
+                video_details.get("lengthSeconds") or video_details.get("duration")
+            )
 
             thumbs = (video_details.get("thumbnail") or {}).get("thumbnails") or []
             images: list[MediaItemImage] = []
@@ -386,6 +404,7 @@ class YTMusicStreamProvider(MusicProvider):
                 item_id=str(prov_track_id),
                 provider=self.instance_id,
                 name=title,
+                duration=duration,
                 provider_mappings=self._mapping(
                     prov_track_id,
                     url=f"https://music.youtube.com/watch?v={prov_track_id}",
@@ -433,11 +452,10 @@ class YTMusicStreamProvider(MusicProvider):
             raise RuntimeError(f"Extraction audio impossible pour {video_id}: {msg}") from err
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Prépare les détails du flux personnalisé (seek géré par get_audio_stream)."""
+        """Prépare les détails du flux audio."""
         stream_url, abr, ext, duration = await asyncio.to_thread(
             self._extract_stream_url_sync, item_id
         )
-        content_type = ContentType.AAC if ext in {"m4a", "aac"} else ContentType.MP3
         return StreamDetails(
             provider=self.instance_id,
             item_id=item_id,
@@ -459,30 +477,44 @@ class YTMusicStreamProvider(MusicProvider):
         streamdetails: StreamDetails,
         seek_position: int = 0,
     ):
-        """Lance un flux ffmpeg démarré à seek_position (en secondes)."""
+        """Génère le flux WAV via ffmpeg avec reconnexion HTTP et secours si -ss renvoie 0 octet."""
+        seek_sec = max(0, int(seek_position or 0))
         source_url = (streamdetails.data or {}).get("url") or streamdetails.path
-        if not source_url:
+        if not source_url or seek_sec > 0:
             source_url, _, _, _ = await asyncio.to_thread(
                 self._extract_stream_url_sync, str(streamdetails.item_id)
             )
 
-        cmd = ["ffmpeg", "-nostdin", "-loglevel", "error"]
-        if seek_position and int(seek_position) > 0:
-            cmd.extend(["-ss", str(int(seek_position))])
-        cmd.extend([
-            "-i",
-            source_url,
-            "-vn",
-            "-ac",
-            "2",
-            "-ar",
-            "44100",
-            "-f",
-            "wav",
-            "pipe:1",
-        ])
+        def _build_cmd(url: str, offset: int) -> list[str]:
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "2",
+            ]
+            if offset > 0:
+                cmd.extend(["-ss", str(offset)])
+            cmd.extend([
+                "-i",
+                url,
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "44100",
+                "-f",
+                "wav",
+                "pipe:1",
+            ])
+            return cmd
 
-        def _start_proc() -> subprocess.Popen[bytes]:
+        def _start_proc(cmd: list[str]) -> subprocess.Popen[bytes]:
             return subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -508,8 +540,17 @@ class YTMusicStreamProvider(MusicProvider):
                     proc.kill()
                     proc.wait()
 
-        proc = await asyncio.to_thread(_start_proc)
+        proc = await asyncio.to_thread(_start_proc, _build_cmd(source_url, seek_sec))
+        first_chunk = await asyncio.to_thread(_read_chunk, proc, 65536)
+
+        if not first_chunk and seek_sec > 0:
+            await asyncio.to_thread(_close_proc, proc)
+            proc = await asyncio.to_thread(_start_proc, _build_cmd(source_url, 0))
+            first_chunk = await asyncio.to_thread(_read_chunk, proc, 65536)
+
         try:
+            if first_chunk:
+                yield first_chunk
             while True:
                 chunk = await asyncio.to_thread(_read_chunk, proc, 65536)
                 if not chunk:
