@@ -1,8 +1,8 @@
 {
   "type": "music",
-  "domain": "custom_yt_stream",
-  "name": "Custom YT Stream",
-  "description": "Catalogue et flux direct basés sur ytmusicapi et yt-dlp",
+  "domain": "yt_music_stream",
+  "name": "YT Music Stream",
+  "description": "Catalogue en streaming direct via ytmusicapi et yt-dlp",
   "codeowners": ["@local"],
   "requirements": ["ytmusicapi>=1.8.0", "yt-dlp>=2025.1.15"],
   "provides": ["artist", "album", "track", "playlist"],
