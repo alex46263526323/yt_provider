@@ -4,11 +4,18 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import yt_dlp
-from music_assistant_models.enums import ContentType, MediaType, ProviderFeature, StreamType
+from music_assistant_models.enums import (
+    ContentType,
+    ImageType,
+    MediaType,
+    ProviderFeature,
+    StreamType,
+)
 from music_assistant_models.media_items import (
     Album,
     Artist,
     AudioFormat,
+    MediaItemImage,
     Playlist,
     ProviderMapping,
     SearchResults,
@@ -72,29 +79,36 @@ class YTMusicStreamProvider(MusicProvider):
         """Aucune configuration requise."""
         return ()
 
-    def _best_thumb(self, item: dict) -> str | None:
+    def _mapping(self, item_id: str, url: str | None = None) -> set[ProviderMapping]:
+        return {
+            ProviderMapping(
+                item_id=str(item_id),
+                provider_domain=self.domain,
+                provider_instance=self.instance_id,
+                url=url,
+            )
+        }
+
+    def _images(self, item: dict) -> list[MediaItemImage]:
         thumbs = item.get("thumbnails")
         if thumbs and isinstance(thumbs, list):
             for thumb in reversed(thumbs):
                 if isinstance(thumb, dict) and thumb.get("url"):
-                    return thumb["url"]
-        return None
+                    return [
+                        MediaItemImage(
+                            type=ImageType.THUMB,
+                            path=thumb["url"],
+                            provider=self.instance_id,
+                            remotely_accessible=True,
+                        )
+                    ]
+        return []
 
     def _clean_title_artist(self, title: str, artist: str) -> tuple[str, str]:
         if (not artist or artist.lower() in {"inconnu", "unknown"}) and " - " in title:
             left, right = title.split(" - ", 1)
             return right.strip(), left.strip()
         return (title or "Titre inconnu").strip(), (artist or "Artiste inconnu").strip()
-
-    def _make_mapping(self, item_id: str, url: str | None = None) -> set[ProviderMapping]:
-        return {
-            ProviderMapping(
-                item_id=item_id,
-                provider_domain=self.domain,
-                provider_instance=self.instance_id,
-                url=url,
-            )
-        }
 
     def _parse_track(self, raw: dict, fallback_artist: str = "Artiste inconnu") -> Track | None:
         video_id = raw.get("videoId")
@@ -104,13 +118,13 @@ class YTMusicStreamProvider(MusicProvider):
         first_artist = artists_raw[0] if artists_raw and isinstance(artists_raw[0], dict) else {}
         raw_artist = first_artist.get("name") or fallback_artist
         title, artist = self._clean_title_artist(raw.get("title", ""), raw_artist)
-        artist_id = first_artist.get("browseId") or artist
+        artist_id = str(first_artist.get("browseId") or artist)
 
         track = Track(
-            item_id=video_id,
+            item_id=str(video_id),
             provider=self.instance_id,
             name=title,
-            provider_mappings=self._make_mapping(
+            provider_mappings=self._mapping(
                 video_id, url=f"https://music.youtube.com/watch?v={video_id}"
             ),
         )
@@ -119,12 +133,12 @@ class YTMusicStreamProvider(MusicProvider):
                 item_id=artist_id,
                 provider=self.instance_id,
                 name=artist,
-                provider_mappings=self._make_mapping(artist_id),
+                provider_mappings=self._mapping(artist_id),
             )
         ]
-        thumb = self._best_thumb(raw)
-        if thumb:
-            track.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        imgs = self._images(raw)
+        if imgs:
+            track.metadata.images = imgs
         return track
 
     async def search(
@@ -151,10 +165,15 @@ class YTMusicStreamProvider(MusicProvider):
                 bid = item.get("browseId")
                 name = item.get("artist") or item.get("title")
                 if bid and name:
-                    art = Artist(item_id=bid, provider=self.instance_id, name=name)
-                    thumb = self._best_thumb(item)
-                    if thumb:
-                        art.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    art = Artist(
+                        item_id=str(bid),
+                        provider=self.instance_id,
+                        name=name,
+                        provider_mappings=self._mapping(bid),
+                    )
+                    imgs = self._images(item)
+                    if imgs:
+                        art.metadata.images = imgs
                     artists.append(art)
 
         if MediaType.TRACK in types:
@@ -174,10 +193,15 @@ class YTMusicStreamProvider(MusicProvider):
                 bid = item.get("browseId")
                 title = item.get("title")
                 if bid and title:
-                    alb = Album(item_id=bid, provider=self.instance_id, name=title)
-                    thumb = self._best_thumb(item)
-                    if thumb:
-                        alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    alb = Album(
+                        item_id=str(bid),
+                        provider=self.instance_id,
+                        name=title,
+                        provider_mappings=self._mapping(bid),
+                    )
+                    imgs = self._images(item)
+                    if imgs:
+                        alb.metadata.images = imgs
                     albums.append(alb)
 
         if MediaType.PLAYLIST in types:
@@ -188,10 +212,15 @@ class YTMusicStreamProvider(MusicProvider):
                 bid = item.get("browseId")
                 title = item.get("title")
                 if bid and title:
-                    pl = Playlist(item_id=bid, provider=self.instance_id, name=title)
-                    thumb = self._best_thumb(item)
-                    if thumb:
-                        pl.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    pl = Playlist(
+                        item_id=str(bid),
+                        provider=self.instance_id,
+                        name=title,
+                        provider_mappings=self._mapping(bid),
+                    )
+                    imgs = self._images(item)
+                    if imgs:
+                        pl.metadata.images = imgs
                     playlists.append(pl)
 
         return SearchResults(artists=artists, albums=albums, tracks=tracks, playlists=playlists)
@@ -199,13 +228,14 @@ class YTMusicStreamProvider(MusicProvider):
     async def get_artist(self, prov_artist_id: str) -> Artist:
         raw = await asyncio.to_thread(self.yt.get_artist, prov_artist_id)
         art = Artist(
-            item_id=prov_artist_id,
+            item_id=str(prov_artist_id),
             provider=self.instance_id,
             name=raw.get("name", "Artiste"),
+            provider_mappings=self._mapping(prov_artist_id),
         )
-        thumb = self._best_thumb(raw)
-        if thumb:
-            art.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        imgs = self._images(raw)
+        if imgs:
+            art.metadata.images = imgs
         return art
 
     async def get_artist_albums(self, prov_artist_id: str) -> list[Album]:
@@ -215,10 +245,15 @@ class YTMusicStreamProvider(MusicProvider):
             bid = item.get("browseId")
             title = item.get("title")
             if bid and title:
-                alb = Album(item_id=bid, provider=self.instance_id, name=title)
-                thumb = self._best_thumb(item)
-                if thumb:
-                    alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                alb = Album(
+                    item_id=str(bid),
+                    provider=self.instance_id,
+                    name=title,
+                    provider_mappings=self._mapping(bid),
+                )
+                imgs = self._images(item)
+                if imgs:
+                    alb.metadata.images = imgs
                 albums.append(alb)
         return albums
 
@@ -235,13 +270,14 @@ class YTMusicStreamProvider(MusicProvider):
     async def get_album(self, prov_album_id: str) -> Album:
         raw = await asyncio.to_thread(self.yt.get_album, prov_album_id)
         alb = Album(
-            item_id=prov_album_id,
+            item_id=str(prov_album_id),
             provider=self.instance_id,
             name=raw.get("title", "Album"),
+            provider_mappings=self._mapping(prov_album_id),
         )
-        thumb = self._best_thumb(raw)
-        if thumb:
-            alb.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        imgs = self._images(raw)
+        if imgs:
+            alb.metadata.images = imgs
         return alb
 
     async def get_album_tracks(self, prov_album_id: str) -> list[Track]:
@@ -252,22 +288,23 @@ class YTMusicStreamProvider(MusicProvider):
             parsed = self._parse_track(item, fallback_artist=album_artist)
             if parsed:
                 if not parsed.metadata.images:
-                    thumb = self._best_thumb(raw)
-                    if thumb:
-                        parsed.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+                    imgs = self._images(raw)
+                    if imgs:
+                        parsed.metadata.images = imgs
                 tracks.append(parsed)
         return tracks
 
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         raw = await asyncio.to_thread(self.yt.get_playlist, prov_playlist_id, limit=100)
         pl = Playlist(
-            item_id=prov_playlist_id,
+            item_id=str(prov_playlist_id),
             provider=self.instance_id,
             name=raw.get("title", "Playlist"),
+            provider_mappings=self._mapping(prov_playlist_id),
         )
-        thumb = self._best_thumb(raw)
-        if thumb:
-            pl.metadata.images = [{"type": "thumb", "path": thumb, "remotely_accessible": True}]
+        imgs = self._images(raw)
+        if imgs:
+            pl.metadata.images = imgs
         return pl
 
     async def get_playlist_tracks(self, prov_playlist_id: str) -> list[Track]:
