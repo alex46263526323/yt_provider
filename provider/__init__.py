@@ -48,7 +48,7 @@ async def setup(
     manifest: ProviderManifest,
     config: ProviderConfig,
 ) -> YTMusicHubGatewayProvider:
-    """Initialise la passerelle légère vers YT Music Hub."""
+    """Initialise la passerelle vers YT Music Hub."""
     return YTMusicHubGatewayProvider(mass, manifest, config, SUPPORTED_FEATURES)
 
 
@@ -65,8 +65,6 @@ class YTMusicHubGatewayProvider(MusicProvider):
         super().__init__(mass, manifest, config, supported_features)
         self._session: aiohttp.ClientSession | None = None
         self._sync_task: asyncio.Task[None] | None = None
-        self._protected_ids: set[str] = set()
-        self._disliked_ids: set[str] = set()
 
     @property
     def hub_url(self) -> str:
@@ -74,13 +72,10 @@ class YTMusicHubGatewayProvider(MusicProvider):
         return raw.rstrip("/")
 
     async def handle_async_init(self) -> None:
-        """Démarre la session HTTP et la boucle de synchronisation symétrique."""
-        timeout = aiohttp.ClientTimeout(total=20, connect=5)
-        self._session = aiohttp.ClientSession(timeout=timeout)
-        self._sync_task = asyncio.create_task(self._periodic_library_sync())
+        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
+        self._sync_task = asyncio.create_task(self._periodic_sync())
 
     async def unload(self, is_removed: bool = False) -> None:
-        """Nettoie les tâches et la session HTTP au déchargement."""
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
             try:
@@ -96,7 +91,6 @@ class YTMusicHubGatewayProvider(MusicProvider):
         action: str | None = None,
         values: dict[str, ConfigValueType] | None = None,
     ) -> tuple[ConfigEntry, ...]:
-        """Configuration de l'URL du serveur Ubuntu."""
         return (
             ConfigEntry(
                 key=CONF_HUB_URL,
@@ -109,12 +103,9 @@ class YTMusicHubGatewayProvider(MusicProvider):
 
     async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
         if not self._session or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=20, connect=5)
-            )
-        url = f"{self.hub_url}{path}"
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
         try:
-            async with self._session.get(url, params=params) as resp:
+            async with self._session.get(f"{self.hub_url}{path}", params=params) as resp:
                 if resp.status == 204 or resp.status >= 400:
                     return None
                 return await resp.json(content_type=None)
@@ -123,84 +114,96 @@ class YTMusicHubGatewayProvider(MusicProvider):
 
     async def _post_json(self, path: str, payload: dict[str, Any]) -> Any:
         if not self._session or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=20, connect=5)
-            )
-        url = f"{self.hub_url}{path}"
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
         try:
-            async with self._session.post(url, json=payload) as resp:
+            async with self._session.post(f"{self.hub_url}{path}", json=payload) as resp:
                 if resp.status == 204 or resp.status >= 400:
                     return None
                 return await resp.json(content_type=None)
         except Exception:
             return None
 
-    # --- SYNCHRONISATION SYMÉTRIQUE BIBLIOTHÈQUE / DISLIKES ---
-    def _collect_library_and_dislikes(self) -> tuple[list[str], list[str]]:
-        """Collecte les IDs de morceaux dans la bibliothèque/favoris MA et ceux exclus/disliked."""
-        in_library: set[str] = set()
-        disliked: set[str] = set()
-
-        music_ctrl = getattr(self.mass, "music", None)
-        tracks_ctrl = getattr(music_ctrl, "tracks", None) if music_ctrl else None
-
-        if tracks_ctrl is not None:
-            for attr_name in ("library_items", "_library_items", "items"):
-                container = getattr(tracks_ctrl, attr_name, None)
-                if isinstance(container, dict):
-                    iterable = container.values()
-                elif isinstance(container, (list, set, tuple)):
-                    iterable = container
-                else:
-                    continue
-
-                for item in iterable:
-                    vid = self._extract_own_video_id(item)
-                    if not vid:
-                        continue
-                    is_fav = bool(getattr(item, "favorite", False))
-                    is_in_lib = bool(getattr(item, "in_library", True))
-                    # Si explicitement marqué non favori ou exclu, on le signale
-                    if is_fav or is_in_lib:
-                        in_library.add(vid)
-
-        return sorted(in_library), sorted(disliked)
-
+    # --- LECTURE BIBLIOTHÈQUE, LIKÉS ET PLAYLISTS DE MUSIC ASSISTANT ---
     def _extract_own_video_id(self, item: Any) -> str | None:
         if item is None:
             return None
         if getattr(item, "provider", None) == self.instance_id and getattr(item, "item_id", None):
             return str(item.item_id)
-        mappings = getattr(item, "provider_mappings", None) or ()
-        for m in mappings:
+        for m in getattr(item, "provider_mappings", None) or ():
             if getattr(m, "provider_instance", None) == self.instance_id and getattr(m, "item_id", None):
                 return str(m.item_id)
         return None
 
-    async def sync_library_state(self) -> None:
-        """Envoie l'état bibliothèque/dislikes à Ubuntu et récupère les IDs protégés."""
-        in_library, disliked = self._collect_library_and_dislikes()
-        res = await self._post_json(
+    def _iter_controller_items(self, ctrl: Any) -> list[Any]:
+        if ctrl is None:
+            return []
+        for attr in ("library_items", "_library_items", "items"):
+            container = getattr(ctrl, attr, None)
+            if isinstance(container, dict):
+                return list(container.values())
+            if isinstance(container, (list, set, tuple)):
+                return list(container)
+        return []
+
+    async def _collect_marked_sources(self) -> tuple[list[str], list[str], list[str]]:
+        library_ids: set[str] = set()
+        liked_ids: set[str] = set()
+        playlist_ids: set[str] = set()
+
+        music = getattr(self.mass, "music", None)
+        tracks_ctrl = getattr(music, "tracks", None) if music else None
+        playlists_ctrl = getattr(music, "playlists", None) if music else None
+
+        for item in self._iter_controller_items(tracks_ctrl):
+            vid = self._extract_own_video_id(item)
+            if not vid:
+                continue
+            library_ids.add(vid)
+            if bool(getattr(item, "favorite", False)):
+                liked_ids.add(vid)
+
+        for pl in self._iter_controller_items(playlists_ctrl):
+            pl_id = getattr(pl, "item_id", None)
+            pl_prov = getattr(pl, "provider", None)
+            if not pl_id or not pl_prov or playlists_ctrl is None:
+                continue
+            get_tracks_fn = getattr(playlists_ctrl, "get_playlist_tracks", None) or getattr(
+                playlists_ctrl, "tracks", None
+            )
+            if callable(get_tracks_fn):
+                try:
+                    res = get_tracks_fn(pl_id, pl_prov)
+                    pl_tracks = await res if asyncio.iscoroutine(res) else res
+                    for t in pl_tracks or []:
+                        vid = self._extract_own_video_id(t)
+                        if vid:
+                            playlist_ids.add(vid)
+                except Exception:
+                    pass
+
+        return sorted(library_ids), sorted(liked_ids), sorted(playlist_ids)
+
+    async def sync_marked_state(self) -> None:
+        lib_ids, liked_ids, pl_ids = await self._collect_marked_sources()
+        await self._post_json(
             "/library/sync",
             {
-                "in_library": in_library,
-                "disliked": disliked,
+                "library": lib_ids,
+                "liked": liked_ids,
+                "playlists": pl_ids,
             },
         )
-        if isinstance(res, dict):
-            self._protected_ids = {str(x) for x in (res.get("protected_ids") or []) if x}
-            self._disliked_ids = {str(x) for x in (res.get("disliked_ids") or []) if x}
 
-    async def _periodic_library_sync(self) -> None:
-        await asyncio.sleep(5)
+    async def _periodic_sync(self) -> None:
+        await asyncio.sleep(3)
         while True:
             try:
-                await self.sync_library_state()
+                await self.sync_marked_state()
             except Exception:
                 pass
-            await asyncio.sleep(120)
+            await asyncio.sleep(60)
 
-    # --- HELPERS MODÈLES MUSIC ASSISTANT ---
+    # --- HELPERS MODÈLES ---
     def _mapping(self, item_id: str) -> set[ProviderMapping]:
         return {
             ProviderMapping(
@@ -244,13 +247,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
         if duration <= 0:
             duration = 0.0
 
-        artists_raw = raw.get("artists") or []
-        artists: list[Artist] = []
-        for a in artists_raw:
-            if isinstance(a, dict) and a.get("name"):
-                artists.append(self._parse_artist(str(a["name"])))
-        if not artists:
-            artists.append(self._parse_artist(fallback_artist))
+        artists = [
+            self._parse_artist(str(a["name"]))
+            for a in (raw.get("artists") or [])
+            if isinstance(a, dict) and a.get("name")
+        ] or [self._parse_artist(fallback_artist)]
 
         track = Track(
             item_id=vid,
@@ -265,7 +266,7 @@ class YTMusicHubGatewayProvider(MusicProvider):
             track.metadata.images = imgs
         return track
 
-    # --- CATALOGUE DÉLÉGUÉ AU SERVEUR UBUNTU ---
+    # --- CATALOGUE ---
     async def search(
         self,
         search_query: str,
@@ -282,32 +283,26 @@ class YTMusicHubGatewayProvider(MusicProvider):
             MediaType.TRACK: "track",
             MediaType.PLAYLIST: "playlist",
         }
-        requested = [type_map[t] for t in types if t in type_map]
-        if not requested:
-            requested = ["artist", "album", "track", "playlist"]
+        requested = [type_map[t] for t in types if t in type_map] or ["artist", "album", "track", "playlist"]
 
         data = await self._get_json(
             "/search",
-            params={
-                "q": search_query,
-                "types": ",".join(requested),
-                "limit": limit,
-            },
+            params={"q": search_query, "types": ",".join(requested), "limit": limit},
         )
         if not isinstance(data, dict):
             return SearchResults()
 
-        artists: list[Artist] = []
-        for item in data.get("artists") or []:
-            if isinstance(item, dict) and item.get("name"):
-                artists.append(self._parse_artist(str(item["name"]), item.get("thumbnail")))
-
+        artists = [
+            self._parse_artist(str(it["name"]), it.get("thumbnail"))
+            for it in (data.get("artists") or [])
+            if isinstance(it, dict) and it.get("name")
+        ]
         albums: list[Album] = []
-        for item in data.get("albums") or []:
-            if not isinstance(item, dict):
+        for it in data.get("albums") or []:
+            if not isinstance(it, dict):
                 continue
-            bid = str(item.get("browse_id") or "").strip()
-            title = str(item.get("title") or "").strip()
+            bid = str(it.get("browse_id") or "").strip()
+            title = str(it.get("title") or "").strip()
             if bid and title:
                 alb = Album(
                     item_id=bid,
@@ -315,26 +310,25 @@ class YTMusicHubGatewayProvider(MusicProvider):
                     name=title,
                     provider_mappings=self._mapping(bid),
                 )
-                if item.get("artist"):
-                    alb.artists = [self._parse_artist(str(item["artist"]))]
-                imgs = self._images(item.get("thumbnail"))
+                if it.get("artist"):
+                    alb.artists = [self._parse_artist(str(it["artist"]))]
+                imgs = self._images(it.get("thumbnail"))
                 if imgs:
                     alb.metadata.images = imgs
                 albums.append(alb)
 
-        tracks: list[Track] = []
-        for item in data.get("tracks") or []:
-            if isinstance(item, dict):
-                parsed = self._parse_track(item)
-                if parsed:
-                    tracks.append(parsed)
+        tracks = [
+            parsed
+            for it in (data.get("tracks") or [])
+            if isinstance(it, dict) and (parsed := self._parse_track(it)) is not None
+        ]
 
         playlists: list[Playlist] = []
-        for item in data.get("playlists") or []:
-            if not isinstance(item, dict):
+        for it in data.get("playlists") or []:
+            if not isinstance(it, dict):
                 continue
-            bid = str(item.get("browse_id") or "").strip()
-            title = str(item.get("title") or "").strip()
+            bid = str(it.get("browse_id") or "").strip()
+            title = str(it.get("title") or "").strip()
             if bid and title:
                 pl = Playlist(
                     item_id=bid,
@@ -342,7 +336,7 @@ class YTMusicHubGatewayProvider(MusicProvider):
                     name=title,
                     provider_mappings=self._mapping(bid),
                 )
-                imgs = self._images(item.get("thumbnail"))
+                imgs = self._images(it.get("thumbnail"))
                 if imgs:
                     pl.metadata.images = imgs
                 playlists.append(pl)
@@ -364,11 +358,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
         if not isinstance(data, list):
             return []
         albums: list[Album] = []
-        for item in data:
-            if not isinstance(item, dict):
+        for it in data:
+            if not isinstance(it, dict):
                 continue
-            bid = str(item.get("browse_id") or "").strip()
-            title = str(item.get("title") or "").strip()
+            bid = str(it.get("browse_id") or "").strip()
+            title = str(it.get("title") or "").strip()
             if bid and title:
                 alb = Album(
                     item_id=bid,
@@ -376,9 +370,9 @@ class YTMusicHubGatewayProvider(MusicProvider):
                     name=title,
                     provider_mappings=self._mapping(bid),
                 )
-                if item.get("artist"):
-                    alb.artists = [self._parse_artist(str(item["artist"]))]
-                imgs = self._images(item.get("thumbnail"))
+                if it.get("artist"):
+                    alb.artists = [self._parse_artist(str(it["artist"]))]
+                imgs = self._images(it.get("thumbnail"))
                 if imgs:
                     alb.metadata.images = imgs
                 albums.append(alb)
@@ -388,13 +382,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
         data = await self._get_json(f"/artist/{quote(str(prov_artist_id), safe='')}/toptracks")
         if not isinstance(data, list):
             return []
-        tracks: list[Track] = []
-        for item in data:
-            if isinstance(item, dict):
-                parsed = self._parse_track(item, fallback_artist=prov_artist_id)
-                if parsed:
-                    tracks.append(parsed)
-        return tracks
+        return [
+            parsed
+            for it in data
+            if isinstance(it, dict) and (parsed := self._parse_track(it, fallback_artist=prov_artist_id)) is not None
+        ]
 
     async def get_album(self, prov_album_id: str) -> Album:
         data = await self._get_json(f"/album/{quote(str(prov_album_id), safe='')}")
@@ -422,13 +414,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
         data = await self._get_json(f"/album/{quote(str(prov_album_id), safe='')}/tracks")
         if not isinstance(data, list):
             return []
-        tracks: list[Track] = []
-        for item in data:
-            if isinstance(item, dict):
-                parsed = self._parse_track(item)
-                if parsed:
-                    tracks.append(parsed)
-        return tracks
+        return [
+            parsed
+            for it in data
+            if isinstance(it, dict) and (parsed := self._parse_track(it)) is not None
+        ]
 
     async def get_playlist(self, prov_playlist_id: str) -> Playlist:
         data = await self._get_json(f"/playlist/{quote(str(prov_playlist_id), safe='')}")
@@ -454,20 +444,16 @@ class YTMusicHubGatewayProvider(MusicProvider):
         data = await self._get_json(f"/playlist/{quote(str(prov_playlist_id), safe='')}/tracks")
         if not isinstance(data, list):
             return []
-        tracks: list[Track] = []
-        for item in data:
-            if isinstance(item, dict):
-                parsed = self._parse_track(item)
-                if parsed:
-                    tracks.append(parsed)
-        return tracks
+        return [
+            parsed
+            for it in data
+            if isinstance(it, dict) and (parsed := self._parse_track(it)) is not None
+        ]
 
     async def get_track(self, prov_track_id: str) -> Track:
         data = await self._get_json(f"/track/{quote(str(prov_track_id), safe='')}")
-        if isinstance(data, dict):
-            parsed = self._parse_track(data)
-            if parsed:
-                return parsed
+        if isinstance(data, dict) and (parsed := self._parse_track(data)) is not None:
+            return parsed
         return Track(
             item_id=str(prov_track_id),
             provider=self.instance_id,
@@ -476,43 +462,49 @@ class YTMusicHubGatewayProvider(MusicProvider):
             provider_mappings=self._mapping(str(prov_track_id)),
         )
 
-    # --- STREAMING FLAC DÉLÉGUÉ À UBUNTU ---
+    # --- CHOIX STRICT DE LA SOURCE SELON L'ÉTAT ---
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
-        """Retourne les détails du flux FLAC avec can_seek adapté à l'état du fichier sur Ubuntu."""
         vid = str(item_id).strip()
-        encoded_vid = quote(vid, safe="")
+        encoded = quote(vid, safe="")
 
         duration = 0.0
-        meta = await self._get_json(f"/track/{encoded_vid}")
+        meta = await self._get_json(f"/track/{encoded}")
         if isinstance(meta, dict):
             duration = float(meta.get("duration") or 0.0)
 
-        # Déclenche une synchro non bloquante de la bibliothèque/dislikes
-        asyncio.create_task(self.sync_library_state())
+        asyncio.create_task(self.sync_marked_state())
 
-        # Vérifie si le fichier FLAC complet est déjà prêt (jusqu'à 4s d'attente si téléchargement actif)
-        is_ready = False
-        for _ in range(8):
-            status_data = await self._get_json(f"/track/{encoded_vid}/status")
-            if isinstance(status_data, dict) and status_data.get("ready"):
-                is_ready = True
-                break
-            if isinstance(status_data, dict) and not status_data.get("downloading"):
-                break
-            await asyncio.sleep(0.5)
+        status = await self._get_json(f"/track/{encoded}/status")
+        file_ready = bool(isinstance(status, dict) and status.get("file_ready"))
 
-        stream_url = f"{self.hub_url}/stream/{encoded_vid}"
+        stream_url = f"{self.hub_url}/stream/{encoded}"
+        if file_ready:
+            return StreamDetails(
+                provider=self.instance_id,
+                item_id=vid,
+                audio_format=AudioFormat(
+                    content_type=ContentType.FLAC,
+                    sample_rate=44100,
+                    bit_rate=1000,
+                    channels=2,
+                ),
+                stream_type=StreamType.HTTP,
+                path=stream_url,
+                duration=duration,
+                can_seek=True,
+            )
+
         return StreamDetails(
             provider=self.instance_id,
             item_id=vid,
             audio_format=AudioFormat(
-                content_type=ContentType.FLAC,
+                content_type=ContentType.WAV,
                 sample_rate=44100,
-                bit_rate=1000,
+                bit_rate=1411,
                 channels=2,
             ),
             stream_type=StreamType.HTTP,
             path=stream_url,
             duration=duration,
-            can_seek=is_ready,
+            can_seek=False,
         )
