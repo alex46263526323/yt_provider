@@ -151,6 +151,71 @@ class YTMusicHubGatewayProvider(MusicProvider):
                 return list(val)
         return []
 
+    # --- LECTURE RÉELLE DE LA BIBLIOTHÈQUE, LIKÉS ET PLAYLISTS ---
+    async def _query_library_tracks(self, tracks_ctrl: Any) -> list[Any]:
+        """Récupère les pistes de la bibliothèque via les méthodes publiques de Music Assistant."""
+        if tracks_ctrl is None:
+            return []
+        for method_name in (
+            "get_library_tracks",
+            "library_items",
+            "get_items",
+        ):
+            fn = getattr(tracks_ctrl, method_name, None)
+            if callable(fn):
+                try:
+                    res = fn(favorite=None, limit=5000, offset=0)
+                    data = await res if asyncio.iscoroutine(res) else res
+                    if data is not None:
+                        items = getattr(data, "items", data)
+                        if isinstance(items, (list, tuple, set)):
+                            return list(items)
+                except TypeError:
+                    try:
+                        res = fn()
+                        data = await res if asyncio.iscoroutine(res) else res
+                        if data is not None:
+                            items = getattr(data, "items", data)
+                            if isinstance(items, (list, tuple, set)):
+                                return list(items)
+                    except Exception:
+                        continue
+                except Exception:
+                    continue
+        return []
+
+    async def _query_playlists(self, playlists_ctrl: Any) -> list[Any]:
+        """Récupère les playlists de la bibliothèque via les méthodes publiques."""
+        if playlists_ctrl is None:
+            return []
+        for method_name in (
+            "get_library_playlists",
+            "library_items",
+            "get_items",
+        ):
+            fn = getattr(playlists_ctrl, method_name, None)
+            if callable(fn):
+                try:
+                    res = fn(limit=1000, offset=0)
+                    data = await res if asyncio.iscoroutine(res) else res
+                    if data is not None:
+                        items = getattr(data, "items", data)
+                        if isinstance(items, (list, tuple, set)):
+                            return list(items)
+                except TypeError:
+                    try:
+                        res = fn()
+                        data = await res if asyncio.iscoroutine(res) else res
+                        if data is not None:
+                            items = getattr(data, "items", data)
+                            if isinstance(items, (list, tuple, set)):
+                                return list(items)
+                    except Exception:
+                        continue
+                except Exception:
+                    continue
+        return []
+
     async def _collect_all_marked_tracks(self) -> tuple[list[str], list[str], list[str]]:
         library_ids: set[str] = set()
         liked_ids: set[str] = set()
@@ -160,23 +225,22 @@ class YTMusicHubGatewayProvider(MusicProvider):
         tracks_ctrl = getattr(music, "tracks", None) if music else None
         playlists_ctrl = getattr(music, "playlists", None) if music else None
 
-        # 1. Tous les morceaux connus de bibliothèque / favoris
-        for item in self._iter_collection(tracks_ctrl):
+        lib_tracks = await self._query_library_tracks(tracks_ctrl)
+        for item in lib_tracks:
             vid = self._extract_own_video_id(item)
             if not vid:
                 continue
-            is_fav = bool(getattr(item, "favorite", False))
-            if is_fav:
-                liked_ids.add(vid)
             library_ids.add(vid)
+            if bool(getattr(item, "favorite", False)):
+                liked_ids.add(vid)
 
-        # 2. Tous les morceaux de toutes les playlists connues
-        for pl in self._iter_collection(playlists_ctrl):
+        lib_playlists = await self._query_playlists(playlists_ctrl)
+        for pl in lib_playlists:
             pl_id = getattr(pl, "item_id", None)
             pl_prov = getattr(pl, "provider", None)
             if not pl_id or not pl_prov or playlists_ctrl is None:
                 continue
-            for method_name in ("get_playlist_tracks", "tracks", "iter_playlist_tracks"):
+            for method_name in ("get_playlist_tracks", "iter_playlist_tracks"):
                 fn = getattr(playlists_ctrl, method_name, None)
                 if callable(fn):
                     try:
@@ -211,6 +275,21 @@ class YTMusicHubGatewayProvider(MusicProvider):
             except Exception:
                 pass
             await asyncio.sleep(15)
+
+    # Hooks déclenchés par Music Assistant lors d'un ajout/retrait bibliothèque ou favori
+    async def add_library_item(self, item: Any) -> bool:
+        vid = self._extract_own_video_id(item)
+        if vid:
+            await self._post_json("/library/mark", {"video_id": vid, "action": "add_library"})
+        asyncio.create_task(self.sync_marked_state())
+        return True
+
+    async def remove_library_item(self, item: Any) -> bool:
+        vid = self._extract_own_video_id(item)
+        if vid:
+            await self._post_json("/library/mark", {"video_id": vid, "action": "remove_library"})
+        asyncio.create_task(self.sync_marked_state())
+        return True
 
     # --- HELPERS MODÈLES ---
     def _mapping(self, item_id: str) -> set[ProviderMapping]:
