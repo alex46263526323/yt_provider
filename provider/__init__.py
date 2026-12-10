@@ -559,39 +559,36 @@ class YTMusicHubGatewayProvider(MusicProvider):
         if isinstance(meta, dict):
             duration = float(meta.get("duration") or 0.0)
 
-        await self.sync_marked_state()
-
-        status = await self._get_json(f"/track/{encoded}/status")
-        file_ready = bool(isinstance(status, dict) and status.get("file_ready"))
-
-        stream_url = f"{self.hub_url}/stream/{encoded}"
-        if file_ready:
-            return StreamDetails(
-                provider=self.instance_id,
-                item_id=vid,
-                audio_format=AudioFormat(
-                    content_type=ContentType.FLAC,
-                    sample_rate=44100,
-                    bit_rate=1000,
-                    channels=2,
-                ),
-                stream_type=StreamType.HTTP,
-                path=stream_url,
-                duration=duration,
-                can_seek=True,
-            )
+        asyncio.create_task(self.sync_marked_state())
 
         return StreamDetails(
             provider=self.instance_id,
             item_id=vid,
             audio_format=AudioFormat(
-                content_type=ContentType.WAV,
+                content_type=ContentType.FLAC,
                 sample_rate=44100,
-                bit_rate=1411,
+                bit_rate=1000,
                 channels=2,
             ),
-            stream_type=StreamType.HTTP,
-            path=stream_url,
+            stream_type=StreamType.CUSTOM,
+            path=f"{self.hub_url}/stream/{encoded}",
             duration=duration,
-            can_seek=False,
+            can_seek=duration > 0,
         )
+
+    async def get_audio_stream(
+        self, streamdetails: StreamDetails, seek_position: float = 0.0
+    ) -> AsyncGenerator[bytes, None]:
+        """Diffuse le flux PCM/FLAC depuis Ubuntu en démarrant directement à seek_position."""
+        vid = quote(str(streamdetails.item_id).strip(), safe="")
+        url = f"{self.hub_url}/pcm/{vid}"
+        params = {"seek": f"{max(0.0, float(seek_position)):.2f}"}
+
+        if not self._session or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=5))
+
+        async with self._session.get(url, params=params) as resp:
+            resp.raise_for_status()
+            async for chunk in resp.content.iter_chunked(65536):
+                if chunk:
+                    yield chunk
