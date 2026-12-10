@@ -565,9 +565,9 @@ class YTMusicHubGatewayProvider(MusicProvider):
             provider=self.instance_id,
             item_id=vid,
             audio_format=AudioFormat(
-                content_type=ContentType.FLAC,
+                content_type=ContentType.WAV,
                 sample_rate=44100,
-                bit_rate=1000,
+                bit_rate=1411,
                 channels=2,
             ),
             stream_type=StreamType.CUSTOM,
@@ -579,10 +579,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
     async def get_audio_stream(
         self, streamdetails: StreamDetails, seek_position: float = 0.0
     ) -> AsyncGenerator[bytes, None]:
-        """Diffuse le flux PCM/FLAC depuis Ubuntu en démarrant directement à seek_position."""
+        """Diffuse le flux WAV depuis Ubuntu avec la position demandée par MA."""
         vid = quote(str(streamdetails.item_id).strip(), safe="")
+        seek_val = max(0.0, float(seek_position or 0.0))
         url = f"{self.hub_url}/pcm/{vid}"
-        params = {"seek": f"{max(0.0, float(seek_position)):.2f}"}
+        params = {"seek": f"{seek_val:.2f}"}
 
         if not self._session or self._session.closed:
             self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=5))
