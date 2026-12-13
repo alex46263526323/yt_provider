@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -9,11 +12,13 @@ from music_assistant_models.config_entries import ConfigEntry, ConfigValueType
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
+    EventType,
     ImageType,
     MediaType,
     ProviderFeature,
     StreamType,
 )
+from music_assistant_models.errors import MediaNotFoundError
 from music_assistant_models.media_items import (
     Album,
     Artist,
@@ -29,6 +34,8 @@ from music_assistant_models.streamdetails import StreamDetails
 from music_assistant.models.music_provider import MusicProvider
 
 if TYPE_CHECKING:
+    from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.event import MassEvent
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -40,6 +47,26 @@ SUPPORTED_FEATURES = {
     ProviderFeature.SEARCH,
     ProviderFeature.ARTIST_ALBUMS,
     ProviderFeature.ARTIST_TOPTRACKS,
+}
+
+# --- Synchronisation bibliothèque -> hub ---
+PAGE_SIZE = 500
+SYNC_POLL_INTERVAL = 120  # secondes : filet de sécurité si aucun événement n'arrive
+SYNC_DEBOUNCE = 3  # secondes : regroupe les rafales d'événements (ajout de tout un album...)
+SYNC_MIN_INTERVAL = 10  # secondes entre deux lectures complètes de la bibliothèque
+SYNC_HEARTBEAT = 600  # renvoie l'état même inchangé (le hub en a besoin pour son délai de grâce)
+
+# --- Correspondance format hub -> MA ---
+CONTAINER_TYPES = {
+    "ogg": ContentType.OGG,
+    "m4a": ContentType.M4A,
+    "flac": ContentType.FLAC,
+}  # webm/matroska : UNKNOWN, ffmpeg détecte le conteneur
+CODEC_TYPES = {
+    "opus": ContentType.OPUS,
+    "aac": ContentType.AAC,
+    "flac": ContentType.FLAC,
+    "vorbis": ContentType.VORBIS,
 }
 
 
@@ -65,6 +92,11 @@ class YTMusicHubGatewayProvider(MusicProvider):
         super().__init__(mass, manifest, config, supported_features)
         self._session: aiohttp.ClientSession | None = None
         self._sync_task: asyncio.Task[None] | None = None
+        self._unsub_events: Any = None
+        self._sync_requested = asyncio.Event()
+        self._last_digest: str | None = None
+        self._last_post = 0.0
+        self._last_sync = 0.0
 
     @property
     def hub_url(self) -> str:
@@ -73,9 +105,21 @@ class YTMusicHubGatewayProvider(MusicProvider):
 
     async def handle_async_init(self) -> None:
         self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
-        self._sync_task = asyncio.create_task(self._continuous_sync_loop())
+        # un ajout/retrait en bibliothèque ou playlist déclenche une synchro quasi immédiate
+        self._unsub_events = self.mass.subscribe(
+            self._on_library_event,
+            (
+                EventType.MEDIA_ITEM_ADDED,
+                EventType.MEDIA_ITEM_UPDATED,
+                EventType.MEDIA_ITEM_DELETED,
+            ),
+        )
+        self._sync_task = asyncio.create_task(self._sync_loop())
 
     async def unload(self, is_removed: bool = False) -> None:
+        if self._unsub_events:
+            self._unsub_events()
+            self._unsub_events = None
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
             try:
@@ -101,195 +145,165 @@ class YTMusicHubGatewayProvider(MusicProvider):
             ),
         )
 
-    async def _get_json(self, path: str, params: dict[str, Any] | None = None) -> Any:
+    def _ensure_session(self) -> aiohttp.ClientSession:
         if not self._session or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
+            self._session = aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=20, connect=5)
+            )
+        return self._session
+
+    async def _get_json(
+        self,
+        path: str,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        kwargs: dict[str, Any] = {}
+        if timeout:
+            kwargs["timeout"] = aiohttp.ClientTimeout(total=timeout, connect=5)
         try:
-            async with self._session.get(f"{self.hub_url}{path}", params=params) as resp:
+            async with self._ensure_session().get(
+                f"{self.hub_url}{path}", params=params, **kwargs
+            ) as resp:
                 if resp.status == 204 or resp.status >= 400:
+                    self.logger.debug("Hub GET %s -> HTTP %s", path, resp.status)
                     return None
                 return await resp.json(content_type=None)
-        except Exception:
+        except Exception as err:  # noqa: BLE001
+            self.logger.debug("Hub GET %s impossible : %s", path, err)
             return None
 
     async def _post_json(self, path: str, payload: dict[str, Any]) -> Any:
-        if not self._session or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20, connect=5))
         try:
-            async with self._session.post(f"{self.hub_url}{path}", json=payload) as resp:
+            async with self._ensure_session().post(f"{self.hub_url}{path}", json=payload) as resp:
                 if resp.status == 204 or resp.status >= 400:
+                    self.logger.warning("Hub POST %s -> HTTP %s", path, resp.status)
                     return None
                 return await resp.json(content_type=None)
-        except Exception:
+        except Exception as err:  # noqa: BLE001
+            self.logger.warning("Hub POST %s impossible : %s", path, err)
             return None
 
-    # --- EXTRACTION D'IDENTIFIANTS & SYNCHRONISATION CONTINUE ---
+    # --- EXTRACTION D'IDENTIFIANTS & SYNCHRONISATION ---
     def _extract_own_video_id(self, item: Any) -> str | None:
+        """video_id YouTube d'un élément MA (élément direct du provider ou item de bibliothèque)."""
         if item is None:
             return None
-        prov_inst = getattr(item, "provider", None)
-        item_id = getattr(item, "item_id", None)
-        if prov_inst == self.instance_id and item_id:
-            return str(item_id)
+        if getattr(item, "provider", None) == self.instance_id and getattr(item, "item_id", None):
+            return str(item.item_id)
         for m in getattr(item, "provider_mappings", None) or ():
-            if getattr(m, "provider_instance", None) == self.instance_id and getattr(m, "item_id", None):
+            if getattr(m, "provider_instance", None) == self.instance_id and getattr(
+                m, "item_id", None
+            ):
                 return str(m.item_id)
         return None
 
-    def _iter_collection(self, obj: Any) -> list[Any]:
-        if obj is None:
-            return []
-        if isinstance(obj, dict):
-            return list(obj.values())
-        if isinstance(obj, (list, set, tuple)):
-            return list(obj)
-        for attr in ("library_items", "_library_items", "items", "_items", "cache"):
-            val = getattr(obj, attr, None)
-            if isinstance(val, dict):
-                return list(val.values())
-            if isinstance(val, (list, set, tuple)):
-                return list(val)
-        return []
-
-    # --- LECTURE RÉELLE DE LA BIBLIOTHÈQUE, LIKÉS ET PLAYLISTS ---
-    async def _query_library_tracks(self, tracks_ctrl: Any) -> list[Any]:
-        """Récupère les pistes de la bibliothèque via les méthodes publiques de Music Assistant."""
-        if tracks_ctrl is None:
-            return []
-        for method_name in (
-            "get_library_tracks",
-            "library_items",
-            "get_items",
-        ):
-            fn = getattr(tracks_ctrl, method_name, None)
-            if callable(fn):
-                try:
-                    res = fn(favorite=None, limit=5000, offset=0)
-                    data = await res if asyncio.iscoroutine(res) else res
-                    if data is not None:
-                        items = getattr(data, "items", data)
-                        if isinstance(items, (list, tuple, set)):
-                            return list(items)
-                except TypeError:
-                    try:
-                        res = fn()
-                        data = await res if asyncio.iscoroutine(res) else res
-                        if data is not None:
-                            items = getattr(data, "items", data)
-                            if isinstance(items, (list, tuple, set)):
-                                return list(items)
-                    except Exception:
-                        continue
-                except Exception:
-                    continue
-        return []
-
-    async def _query_playlists(self, playlists_ctrl: Any) -> list[Any]:
-        """Récupère les playlists de la bibliothèque via les méthodes publiques."""
-        if playlists_ctrl is None:
-            return []
-        for method_name in (
-            "get_library_playlists",
-            "library_items",
-            "get_items",
-        ):
-            fn = getattr(playlists_ctrl, method_name, None)
-            if callable(fn):
-                try:
-                    res = fn(limit=1000, offset=0)
-                    data = await res if asyncio.iscoroutine(res) else res
-                    if data is not None:
-                        items = getattr(data, "items", data)
-                        if isinstance(items, (list, tuple, set)):
-                            return list(items)
-                except TypeError:
-                    try:
-                        res = fn()
-                        data = await res if asyncio.iscoroutine(res) else res
-                        if data is not None:
-                            items = getattr(data, "items", data)
-                            if isinstance(items, (list, tuple, set)):
-                                return list(items)
-                    except Exception:
-                        continue
-                except Exception:
-                    continue
-        return []
-
-    async def _collect_all_marked_tracks(self) -> tuple[list[str], list[str], list[str]]:
-        library_ids: set[str] = set()
-        liked_ids: set[str] = set()
-        playlist_ids: set[str] = set()
-
-        music = getattr(self.mass, "music", None)
-        tracks_ctrl = getattr(music, "tracks", None) if music else None
-        playlists_ctrl = getattr(music, "playlists", None) if music else None
-
-        lib_tracks = await self._query_library_tracks(tracks_ctrl)
-        for item in lib_tracks:
-            vid = self._extract_own_video_id(item)
-            if not vid:
-                continue
-            library_ids.add(vid)
-            if bool(getattr(item, "favorite", False)):
-                liked_ids.add(vid)
-
-        lib_playlists = await self._query_playlists(playlists_ctrl)
-        for pl in lib_playlists:
-            pl_id = getattr(pl, "item_id", None)
-            pl_prov = getattr(pl, "provider", None)
-            if not pl_id or not pl_prov or playlists_ctrl is None:
-                continue
-            for method_name in ("get_playlist_tracks", "iter_playlist_tracks"):
-                fn = getattr(playlists_ctrl, method_name, None)
-                if callable(fn):
-                    try:
-                        res = fn(pl_id, pl_prov)
-                        pl_tracks = await res if asyncio.iscoroutine(res) else res
-                        for t in pl_tracks or []:
-                            vid = self._extract_own_video_id(t)
-                            if vid:
-                                playlist_ids.add(vid)
-                        break
-                    except Exception:
-                        continue
-
-        return sorted(library_ids), sorted(liked_ids), sorted(playlist_ids)
-
-    async def sync_marked_state(self) -> None:
-        lib_ids, liked_ids, pl_ids = await self._collect_all_marked_tracks()
-        await self._post_json(
-            "/library/sync",
-            {
-                "library": lib_ids,
-                "liked": liked_ids,
-                "playlists": pl_ids,
-            },
+    def _playlist_may_contain_own_tracks(self, playlist: Any) -> bool:
+        """Évite de lire les playlists d'autres services (Spotify...) à chaque synchro."""
+        mappings = getattr(playlist, "provider_mappings", None) or ()
+        if not mappings:
+            return True
+        return any(
+            getattr(m, "provider_instance", None) == self.instance_id
+            or getattr(m, "provider_domain", None) == "builtin"
+            for m in mappings
         )
 
-    async def _continuous_sync_loop(self) -> None:
+    async def _collect_all_marked_tracks(self) -> tuple[list[str], list[str]] | None:
+        """Lit la bibliothèque MA. Retourne None au moindre doute (jamais une liste partielle).
+
+        Les « likes » ne sont pas lus : dans MA dev ils sont par utilisateur et invisibles
+        pour un appel interne. Un like exige de toute façon que le son soit en bibliothèque.
+        """
+        music = self.mass.music
+        library_ids: set[str] = set()
+        playlist_ids: set[str] = set()
+        try:
+            offset = 0
+            while True:
+                page = await music.tracks.library_items(
+                    provider=self.instance_id, limit=PAGE_SIZE, offset=offset
+                )
+                for item in page:
+                    if vid := self._extract_own_video_id(item):
+                        library_ids.add(vid)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
+
+            playlists: list[Any] = []
+            offset = 0
+            while True:
+                page = await music.playlists.library_items(limit=PAGE_SIZE, offset=offset)
+                playlists.extend(page)
+                if len(page) < PAGE_SIZE:
+                    break
+                offset += PAGE_SIZE
+
+            for pl in playlists:
+                if not self._playlist_may_contain_own_tracks(pl):
+                    continue
+                for track in await music.playlists.tracks(pl.item_id, pl.provider, limit=0):
+                    if getattr(track, "media_type", None) != MediaType.TRACK:
+                        continue
+                    if vid := self._extract_own_video_id(track):
+                        playlist_ids.add(vid)
+        except Exception as err:  # noqa: BLE001
+            self.logger.warning(
+                "Lecture de la bibliothèque impossible, synchro ignorée (le cache du hub "
+                "reste intact) : %s",
+                err,
+            )
+            return None
+        return sorted(library_ids), sorted(playlist_ids)
+
+    async def sync_marked_state(self) -> bool:
+        collected = await self._collect_all_marked_tracks()
+        if collected is None:
+            return False
+        library_ids, playlist_ids = collected
+        payload = {
+            "complete": True,
+            "library": library_ids,
+            "liked": [],
+            "playlists": playlist_ids,
+        }
+        digest = hashlib.sha1(  # noqa: S324 - simple empreinte de changement
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest()
+        now = time.monotonic()
+        if digest == self._last_digest and now - self._last_post < SYNC_HEARTBEAT:
+            return True
+        if await self._post_json("/library/sync", payload) is None:
+            return False
+        self._last_digest = digest
+        self._last_post = now
+        return True
+
+    async def _on_library_event(self, event: MassEvent) -> None:
+        media_type = getattr(getattr(event, "data", None), "media_type", None)
+        if media_type is None or media_type in (MediaType.TRACK, MediaType.PLAYLIST):
+            self._sync_requested.set()
+
+    async def _sync_loop(self) -> None:
         await asyncio.sleep(2)
         while True:
+            wait = SYNC_MIN_INTERVAL - (time.monotonic() - self._last_sync)
+            if wait > 0:
+                await asyncio.sleep(wait)
+            self._sync_requested.clear()
+            self._last_sync = time.monotonic()
             try:
                 await self.sync_marked_state()
-            except Exception:
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                self.logger.exception("Erreur inattendue pendant la synchro avec le hub")
+            try:
+                await asyncio.wait_for(self._sync_requested.wait(), timeout=SYNC_POLL_INTERVAL)
+                await asyncio.sleep(SYNC_DEBOUNCE)
+            except asyncio.TimeoutError:
                 pass
-            await asyncio.sleep(15)
-
-    # Hooks déclenchés par Music Assistant lors d'un ajout/retrait bibliothèque ou favori
-    async def add_library_item(self, item: Any) -> bool:
-        vid = self._extract_own_video_id(item)
-        if vid:
-            await self._post_json("/library/mark", {"video_id": vid, "action": "add_library"})
-        asyncio.create_task(self.sync_marked_state())
-        return True
-
-    async def remove_library_item(self, item: Any) -> bool:
-        vid = self._extract_own_video_id(item)
-        if vid:
-            await self._post_json("/library/mark", {"video_id": vid, "action": "remove_library"})
-        asyncio.create_task(self.sync_marked_state())
-        return True
 
     # --- HELPERS MODÈLES ---
     def _mapping(self, item_id: str) -> set[ProviderMapping]:
@@ -529,7 +543,7 @@ class YTMusicHubGatewayProvider(MusicProvider):
         )
 
     async def get_playlist_tracks(self, prov_playlist_id: str) -> list[Track]:
-        data = await self._get_json(f"/playlist/{quote(str(prov_album_id), safe='')}/tracks") if False else await self._get_json(f"/playlist/{quote(str(prov_playlist_id), safe='')}/tracks")
+        data = await self._get_json(f"/playlist/{quote(str(prov_playlist_id), safe='')}/tracks")
         if not isinstance(data, list):
             return []
         return [
@@ -550,48 +564,44 @@ class YTMusicHubGatewayProvider(MusicProvider):
             provider_mappings=self._mapping(str(prov_track_id)),
         )
 
+    def _audio_format_from_info(self, info: dict[str, Any]) -> AudioFormat:
+        codec = str(info.get("codec") or "")
+        container = str(info.get("container") or "")
+        default_rate = 48000 if codec == "opus" else 44100
+        return AudioFormat(
+            content_type=CONTAINER_TYPES.get(container, ContentType.UNKNOWN),
+            codec_type=CODEC_TYPES.get(codec, ContentType.UNKNOWN),
+            sample_rate=int(info.get("sample_rate") or default_rate),
+            channels=int(info.get("channels") or 2),
+            bit_rate=int(info["bit_rate"]) if info.get("bit_rate") else None,
+        )
+
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
+        """Décrit le flux du hub. Il est TOUJOURS seekable (HTTP Range), téléchargé ou non."""
         vid = str(item_id).strip()
-        encoded = quote(vid, safe="")
+        info = await self._get_json(
+            f"/stream_info/{quote(vid, safe='')}",
+            timeout=45,  # la résolution yt-dlp d'un son non téléchargé peut prendre quelques secondes
+        )
+        if not isinstance(info, dict):
+            msg = f"Son {vid} introuvable, ou hub YT Music injoignable ({self.hub_url})"
+            raise MediaNotFoundError(msg)
 
-        duration = 0.0
-        meta = await self._get_json(f"/track/{encoded}")
-        if isinstance(meta, dict):
-            duration = float(meta.get("duration") or 0.0)
-
-        await self.sync_marked_state()
-
-        status = await self._get_json(f"/track/{encoded}/status")
-        file_ready = bool(isinstance(status, dict) and status.get("file_ready"))
-
-        stream_url = f"{self.hub_url}/stream/{encoded}"
-        if file_ready:
-            return StreamDetails(
-                provider=self.instance_id,
-                item_id=vid,
-                audio_format=AudioFormat(
-                    content_type=ContentType.FLAC,
-                    sample_rate=44100,
-                    bit_rate=1000,
-                    channels=2,
-                ),
-                stream_type=StreamType.HTTP,
-                path=stream_url,
-                duration=duration,
-                can_seek=True,
-            )
-
+        ready = bool(info.get("ready"))
+        duration = float(info.get("duration") or 0.0)
         return StreamDetails(
             provider=self.instance_id,
             item_id=vid,
-            audio_format=AudioFormat(
-                content_type=ContentType.WAV,
-                sample_rate=44100,
-                bit_rate=1411,
-                channels=2,
-            ),
+            media_type=media_type,
+            audio_format=self._audio_format_from_info(info),
             stream_type=StreamType.HTTP,
-            path=stream_url,
-            duration=duration,
-            can_seek=False,
+            path=f"{self.hub_url}/stream/{quote(vid, safe='')}",
+            duration=duration or None,
+            # allow_seek est l'interrupteur côté serveur MA : sans lui toute reprise après
+            # pause ou tout seek est ramené à 0 ("seeking is not possible on this stream!").
+            allow_seek=True,
+            can_seek=True,
+            # un son non téléchargé arrive d'YouTube au rythme de la lecture : MA doit alors
+            # seeker à la source (requête Range) au lieu de pré-lire jusqu'à la position
+            is_realtime=not ready,
         )
